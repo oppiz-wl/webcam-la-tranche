@@ -1,0 +1,45 @@
+# Toutes les 15 min de 5h à 20h45 UTC (7h-22h45 l'été, 6h-21h45 l'hiver) ; capture.py vérifie
+# lui-même le jour (soleil) et la marée (>= 4,20 m), sinon le lancement s'arrête en ~10 s.
+# Les vidéos et images vont dans une release par jour (onglet « Releases » du dépôt).
+name: Capture webcam La Tranche
+
+on:
+  schedule:
+    - cron: "*/15 5-20 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Capturer même la nuit ou à marée basse (test)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Jour et marée
+        id: verif
+        run: python3 capture.py --verifier ${{ inputs.force && '--force' || '' }}
+
+      - name: Installer ffmpeg
+        if: steps.verif.outputs.capturer == 'true'
+        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Capture (vidéo 1 min + 5 images)
+        if: steps.verif.outputs.capturer == 'true'
+        run: python3 capture.py --sortie sortie --force
+
+      - name: Envoi dans la release du jour
+        if: steps.verif.outputs.capturer == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jour=$(TZ=Europe/Paris date +%F)
+          gh release view "$jour" >/dev/null 2>&1 || gh release create "$jour" --title "Captures du $jour" --notes ""
+          gh release upload "$jour" sortie/*.mp4 sortie/*.jpg --clobber
