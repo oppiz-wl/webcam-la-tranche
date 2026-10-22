@@ -27,9 +27,25 @@ jobs:
         id: verif
         run: python3 capture.py --verifier ${{ inputs.force && '--force' || '' }}
 
-      - name: Installer ffmpeg
+      # ffmpeg statique (apt-get est trop lent), téléchargé une fois puis gardé en cache
+      - name: ffmpeg en cache
+        id: cache-ffmpeg
         if: steps.verif.outputs.capturer == 'true'
-        run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-btbn-linux64
+
+      - name: Télécharger ffmpeg
+        if: steps.verif.outputs.capturer == 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ffmpeg
+          curl -sSfL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            | tar -xJ -C ~/ffmpeg --strip-components=2 --wildcards '*/bin/ffmpeg'
+
+      - name: ffmpeg dans le PATH
+        if: steps.verif.outputs.capturer == 'true'
+        run: echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
 
       - name: Capture (vidéo 1 min + 5 images)
         if: steps.verif.outputs.capturer == 'true'
