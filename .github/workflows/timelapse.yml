@@ -1,0 +1,63 @@
+# Chaque soir à 21h15 UTC (23h15 l'été, 22h15 l'hiver), après la dernière capture : timelapse
+# des images du jour (release du jour), envoyé au bot Telegram et ajouté à la release.
+name: Timelapse du jour
+
+on:
+  schedule:
+    - cron: "15 21 * * *"
+  workflow_dispatch:
+    inputs:
+      jour:
+        description: "Jour (AAAA-MM-JJ), vide = aujourd'hui"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  timelapse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Images du jour
+        id: images
+        run: |
+          jour="${{ inputs.jour }}"
+          [ -n "$jour" ] || jour=$(TZ=Europe/Paris date +%F)
+          echo "jour=$jour" >> "$GITHUB_OUTPUT"
+          if gh release download "$jour" -p '*.jpg' -D images; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pas de captures le $jour"
+          fi
+
+      - name: ffmpeg en cache
+        id: cache-ffmpeg
+        if: steps.images.outputs.ok == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-btbn-linux64
+
+      - name: Télécharger ffmpeg
+        if: steps.images.outputs.ok == 'true' && steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ffmpeg
+          curl -sSfL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            | tar -xJ -C ~/ffmpeg --strip-components=2 --wildcards '*/bin/ffmpeg'
+
+      - name: Timelapse et envoi Telegram
+        if: steps.images.outputs.ok == 'true'
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+        run: |
+          export PATH="$HOME/ffmpeg:$PATH"
+          python3 capture.py --timelapse images --sortie sortie
+          ls sortie/*_timelapse.mp4 >/dev/null 2>&1 || exit 0
+          gh release upload "${{ steps.images.outputs.jour }}" sortie/*_timelapse.mp4 --clobber

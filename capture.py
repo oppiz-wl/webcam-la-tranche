@@ -1,20 +1,26 @@
 """Captures de la webcam Viewsurf « La Tranche-sur-Mer - Embarcadère » (ffmpeg + Python pur).
 
-  python capture.py [--sortie DOSSIER] [--force]
+  python capture.py --verifier              -> capturer=true/false (jour, marée, houle)
+  python capture.py --deja-verifie          -> capture sans revérifier (lancé après --verifier)
+  python capture.py --force                 -> capture quoi qu'il arrive, sans filtre (test)
+  python capture.py --timelapse IMAGES      -> timelapse des images d'une journée
+  options : --sortie DOSSIER (défaut : sortie)
 
-Lancé toutes les 15 min par GitHub Actions (.github/workflows/capture.yml), ou à la main.
-Conditions : il fait jour (lever - 30 min à coucher + 30 min) ET la hauteur d'eau SHOM à
-L'Aiguillon-sur-Mer (port de référence le plus proche) est d'au moins HAUTEUR_MIN.
---force ignore les deux conditions (test).
+Lancé par GitHub Actions (.github/workflows/capture.yml et timelapse.yml), ou à la main.
+Conditions : il fait jour (lever - 30 min à coucher + 30 min), la hauteur d'eau SHOM à
+L'Aiguillon-sur-Mer (port de référence le plus proche) atteint HAUTEUR_MIN et, si HOULE_MIN est
+défini, la hauteur des vagues Open-Meteo l'atteint aussi.
 
 La playlist HLS garde les ~144 dernières secondes du direct : on télécharge les derniers segments
-(12 s chacun) au lieu d'attendre, on les assemble en une vidéo d'une minute (MP4 fragmenté, sans
-réencodage) et ffmpeg en extrait NB_IMAGES images espacées de ECART secondes.
+(12 s chacun) au lieu d'attendre, on les assemble en une vidéo d'une minute (sans réencodage) et
+ffmpeg en extrait NB_IMAGES images espacées de ECART secondes. Une capture inutile (image noire ou
+figée) est jetée.
 
 Sortie : DOSSIER/AAAA-MM-JJ_HHhMM.mp4 et AAAA-MM-JJ_HHhMM_1..5.jpg (heure du lancement ; l'heure
 exacte est incrustée sur l'image), une ligne de journal par lancement dans DOSSIER/capture.log.
-Si TELEGRAM_TOKEN et TELEGRAM_CHAT sont définis, l'album (date, heure, hauteur d'eau en légende)
-est aussi envoyé dans la conversation du bot Telegram (configuration : config_telegram.py).
+Si TELEGRAM_TOKEN et TELEGRAM_CHAT sont définis, l'album (date, marée, vagues, vent en légende)
+est envoyé au bot Telegram (configuration : config_telegram.py) ; seule la première capture
+d'une marée fait sonner le téléphone, les suivantes (et les tests --force) arrivent en silence.
 """
 import json, math, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -22,15 +28,27 @@ from pathlib import Path
 
 PAGE = "https://pv.viewsurf.com/2094/La-Tranche-sur-mer-Embarcadere"
 FLUX = "https://ds2-cache.quanteec.com/contents/encodings/live/{source}/master.m3u8"
-MAREE = ("https://services.data.shom.fr/b2q8lrcdl4s04cbabsj4nhcb/hdm/spm/wl?harborName={port}"
-         "&duration=1&date={jour}&utc=standard&nbWaterLevels=288")   # heure légale, pas de 5 min
+SHOM = "https://services.data.shom.fr/b2q8lrcdl4s04cbabsj4nhcb/hdm/spm/"
+MAREE = SHOM + "wl?harborName={port}&duration=1&date={jour}&utc=standard&nbWaterLevels=288"
+COEFF = SHOM + "coeff?harborName={port}&duration=1&date={jour}&utc=1&correlation=1"
+VAGUES = ("https://marine-api.open-meteo.com/v1/marine?latitude=46.33&longitude=-1.45"
+          "&current=wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_period")
+VENT = ("https://api.open-meteo.com/v1/forecast?latitude=46.345&longitude=-1.433"
+        "&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m")
 PORT_MAREE = "AIGUILLON_SUR_MER"
-HAUTEUR_MIN = 4.00                 # m au-dessus du zéro des cartes
+HAUTEUR_MIN = 4.00                  # m au-dessus du zéro des cartes
+HOULE_MIN = None                    # m de vagues (ex. 1.0) ; None = pas de condition de houle
+CADRAGE = None                      # (x, y, largeur, hauteur) en fractions de l'image : vidéo
+                                    # recadrée 1280 px pour le téléphone ; None = vidéo entière
 DUREE_VIDEO = 60                    # s
 NB_IMAGES, ECART = 5, 10            # 5 images espacées de 10 s
+INTERVALLE = timedelta(minutes=15)  # écart entre deux lancements (première capture d'une marée)
 LAT, LON = 46.345, -1.433           # La Tranche-sur-Mer, pour le lever/coucher du soleil
 MARGE = timedelta(minutes=30)
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://maree.shom.fr/"}
+JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+ROSE = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO"]
+BEAUFORT = [1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118]    # km/h, seuils des forces 1 à 12
 try:
     from zoneinfo import ZoneInfo
     PARIS = ZoneInfo("Europe/Paris")
@@ -49,6 +67,10 @@ def _ffmpeg():
         Path.home().glob("AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg*/*/bin/ffmpeg.exe")))
 
 
+def _num(x, decimales=1):
+    return f"{x:.{decimales}f}".replace(".", ",")
+
+
 def soleil(jour):
     """(lever, coucher) en UTC pour LAT/LON, formule NOAA simplifiée (précision ~2 min)."""
     n = jour.timetuple().tm_yday
@@ -65,16 +87,130 @@ def soleil(jour):
     return minuit + timedelta(minutes=midi - 4 * ha), minuit + timedelta(minutes=midi + 4 * ha)
 
 
-def hauteur_eau(local):
-    """Hauteur d'eau prédite (m) à l'heure légale `local`, interpolée entre deux points SHOM."""
+_series = {}
+
+
+def maree(local):
+    """Marée prédite à l'heure légale `local` : hauteur interpolée entre deux points SHOM (5 min),
+    sens, pleine mer la plus proche (heure, hauteur) et son coefficient (None si indisponible)."""
     jour = f"{local:%Y-%m-%d}"
-    points = json.loads(_get(MAREE.format(port=PORT_MAREE, jour=jour)))[jour]
+    if jour not in _series:
+        points = json.loads(_get(MAREE.format(port=PORT_MAREE, jour=jour)))[jour]
+        _series[jour] = [(int(h[:2]) * 60 + int(h[3:5]), v) for h, v in points]
+    serie = _series[jour]
     minutes = local.hour * 60 + local.minute + local.second / 60
-    serie = [(int(h[:2]) * 60 + int(h[3:5]), v) for h, v in points]
+    hauteur, montante = serie[-1][1], False
     for (m1, v1), (m2, v2) in zip(serie, serie[1:]):
         if m1 <= minutes <= m2:
-            return v1 + (v2 - v1) * (minutes - m1) / (m2 - m1)
-    return serie[-1][1]
+            hauteur, montante = v1 + (v2 - v1) * (minutes - m1) / (m2 - m1), v2 > v1
+            break
+    pleines = [serie[k] for k in range(1, len(serie) - 1)
+               if serie[k][1] >= serie[k - 1][1] and serie[k][1] > serie[k + 1][1]]
+    pm = min(pleines, key=lambda p: abs(p[0] - minutes)) if pleines else None
+    coef = None
+    try:
+        coefs = json.loads(_get(COEFF.format(port=PORT_MAREE, jour=jour)))[0][0]
+        coef = int(coefs[pleines.index(pm)] if len(coefs) == len(pleines) else max(coefs, key=int))
+    except Exception:
+        pass
+    return {"hauteur": hauteur, "montante": montante, "pm": pm, "coef": coef}
+
+
+def meteo():
+    """Vagues et vent actuels (Open-Meteo, sans clé) ; None si indisponible."""
+    try:
+        v, w = json.loads(_get(VAGUES))["current"], json.loads(_get(VENT))["current"]
+    except Exception:
+        return None
+    return {"vagues": v["wave_height"], "periode": v["wave_period"], "dir_vagues": v["wave_direction"],
+            "houle": v["swell_wave_height"], "periode_houle": v["swell_wave_period"],
+            "vent": w["wind_speed_10m"], "dir_vent": w["wind_direction_10m"], "rafales": w["wind_gusts_10m"]}
+
+
+def conditions(local, houle=True):
+    """(capturer ?, description, marée ou None, météo ou None). houle=False : sans Open-Meteo."""
+    maintenant = local.astimezone(timezone.utc)
+    lever, coucher = soleil(local.date())
+    jour = lever - MARGE <= maintenant <= coucher + MARGE
+    texte = "jour" if jour else "nuit"
+    try:
+        mr = maree(local)
+    except Exception as e:                  # SHOM indisponible : on capture quand même (de jour)
+        mr, texte = None, f"{texte}, marée inconnue ({e})"
+    if mr:
+        texte += f", marée {mr['hauteur']:.2f} m"
+        if mr["hauteur"] < HAUTEUR_MIN:
+            return False, f"{texte} < {HAUTEUR_MIN:.2f} m", mr, None
+    mt = meteo() if houle and jour else None
+    if mt and HOULE_MIN is not None:
+        texte += f", vagues {mt['vagues']:.1f} m"
+        if mt["vagues"] < HOULE_MIN:
+            return False, f"{texte} < {HOULE_MIN:.1f} m", mr, mt
+    return jour, texte, mr, mt
+
+
+def legende(local, mr, mt):
+    lignes = ["📍 La Tranche-sur-Mer — embarcadère",
+              f"🗓 {JOURS[local.weekday()]} {local:%d/%m/%Y} à {local:%Hh%M}"]
+    if mr:
+        ligne = f"🌊 Marée {'montante' if mr['montante'] else 'descendante'} : {_num(mr['hauteur'], 2)} m"
+        if mr["pm"]:
+            m, h = mr["pm"]
+            ligne += f" · PM {int(m // 60):02d}h{int(m % 60):02d} ({_num(h, 2)} m)"
+        if mr["coef"]:
+            ligne += f" · coef {mr['coef']}"
+        lignes.append(ligne)
+    else:
+        lignes.append("🌊 Marée : inconnue (SHOM indisponible)")
+    if mt:
+        lignes.append(f"🏄 Vagues {_num(mt['vagues'])} m · {_num(mt['periode'])} s · "
+                      f"{ROSE[round(mt['dir_vagues'] / 22.5) % 16]} — houle {_num(mt['houle'])} m · "
+                      f"{_num(mt['periode_houle'])} s")
+        force = sum(mt["vent"] >= s for s in BEAUFORT)
+        lignes.append(f"💨 Vent {ROSE[round(mt['dir_vent'] / 22.5) % 16]} {mt['vent']:.0f} km/h "
+                      f"(force {force}) · rafales {mt['rafales']:.0f} km/h")
+    return "\n".join(lignes)
+
+
+def telegram(methode, champs, fichiers=()):
+    """Appel de l'API du bot (secrets TELEGRAM_TOKEN et TELEGRAM_CHAT), fichiers envoyés en
+    formulaire multipart écrit à la main pour rester sans dépendance."""
+    jeton, chat = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("TELEGRAM_CHAT")
+    if not (jeton and chat):
+        return "telegram non configuré"
+    limite = "----capture" + os.urandom(8).hex()
+    corps = bytearray()
+    for nom, valeur in {"chat_id": chat, **champs}.items():
+        corps += (f"--{limite}\r\nContent-Disposition: form-data; name=\"{nom}\"\r\n\r\n"
+                  f"{valeur}\r\n").encode()
+    for nom, f in fichiers:
+        corps += (f"--{limite}\r\nContent-Disposition: form-data; name=\"{nom}\"; "
+                  f"filename=\"{f.name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
+        corps += f.read_bytes() + b"\r\n"
+    corps += f"--{limite}--\r\n".encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{jeton}/{methode}", data=bytes(corps),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={limite}"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return "telegram ok" if json.load(r).get("ok") else "telegram refusé"
+    except urllib.error.HTTPError as e:
+        return f"telegram ÉCHEC ({e.code} {e.read().decode('utf-8', 'replace')[:200]})"
+
+
+def envoyer_album(fichiers, texte, silencieux):
+    """Vidéo + images en un seul album."""
+    media = []
+    for i, f in enumerate(fichiers):
+        if f.suffix == ".mp4":
+            l, h = (1280, round(1280 * CADRAGE[3] * 1856 / (CADRAGE[2] * 3712)) // 2 * 2) if CADRAGE else (3712, 1856)
+            media.append({"type": "video", "media": f"attach://f{i}", "supports_streaming": True,
+                          "width": l, "height": h, "duration": DUREE_VIDEO})
+        else:
+            media.append({"type": "photo", "media": f"attach://f{i}"})
+    media[0]["caption"] = texte
+    return telegram("sendMediaGroup", {"media": json.dumps(media, ensure_ascii=False),
+                                       "disable_notification": "true" if silencieux else "false"},
+                    [(f"f{i}", f) for i, f in enumerate(fichiers)])
 
 
 def source_du_flux():
@@ -130,75 +266,69 @@ def capture(sortie, nom):
     return fichiers
 
 
-def conditions(local):
-    """(capturer ?, description, hauteur d'eau en m ou None si le SHOM ne répond pas)."""
-    maintenant = local.astimezone(timezone.utc)
-    lever, coucher = soleil(local.date())
-    jour = lever - MARGE <= maintenant <= coucher + MARGE
-    try:
-        hauteur = hauteur_eau(local)
-    except Exception as e:                  # SHOM indisponible : on capture quand même (de jour)
-        return jour, f"{'jour' if jour else 'nuit'}, marée inconnue ({e})", None
-    texte = f"{'jour' if jour else 'nuit'}, marée {hauteur:.2f} m"
-    if hauteur < HAUTEUR_MIN:
-        return False, f"{texte} < {HAUTEUR_MIN:.2f} m", hauteur
-    return jour, texte, hauteur
+def video_telephone(video):
+    """Zone CADRAGE de la vidéo, réencodée en 1280 px de large (fichier séparé, pour Telegram)."""
+    x, y, l, h = CADRAGE
+    sortie = video.with_name(video.stem + "_tel.mp4")
+    subprocess.run([_ffmpeg(), "-v", "error", "-y", "-i", str(video), "-vf",
+                    f"crop=iw*{l}:ih*{h}:iw*{x}:ih*{y},scale=1280:-2", "-c:v", "libx264",
+                    "-preset", "veryfast", "-crf", "26", "-an", "-movflags", "+faststart", str(sortie)],
+                   check=True)
+    return sortie
 
 
-JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+def _gris(image):
+    """Image réduite à 64x32 niveaux de gris (octets bruts)."""
+    return subprocess.run([_ffmpeg(), "-v", "error", "-i", str(image), "-vf", "scale=64:32,format=gray",
+                           "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
 
 
-def legende(local, hauteur):
-    eau = f"{hauteur:.2f}".replace(".", ",") + " m" if hauteur is not None else "inconnue"
-    return (f"📍 La Tranche-sur-Mer — embarcadère\n"
-            f"🗓 {JOURS[local.weekday()]} {local:%d/%m/%Y} à {local:%Hh%M}\n"
-            f"🌊 Hauteur d'eau : {eau} (SHOM, L'Aiguillon-sur-Mer)")
+def inutile(images):
+    """Raison de jeter la capture (image noire, ou figée entre la première et la dernière image),
+    sinon None."""
+    a, b = _gris(images[0]), _gris(images[-1])
+    if sum(a) / len(a) < 25:
+        return "image noire"
+    if sum(abs(p - q) for p, q in zip(a, b)) / len(a) < 0.05:
+        return "image figée"
+    return None
 
 
-def envoyer_telegram(fichiers, texte):
-    """Vidéo + images en un seul album dans la conversation du bot (secrets TELEGRAM_TOKEN et
-    TELEGRAM_CHAT). Formulaire multipart écrit à la main pour rester sans dépendance."""
-    jeton, chat = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("TELEGRAM_CHAT")
-    if not (jeton and chat):
-        return "telegram non configuré"
-    media, parties = [], []
-    for i, f in enumerate(fichiers):
-        if f.suffix == ".mp4":
-            m = {"type": "video", "media": f"attach://f{i}", "supports_streaming": True,
-                 "width": 3712, "height": 1856, "duration": DUREE_VIDEO}
-        else:
-            m = {"type": "photo", "media": f"attach://f{i}"}
-        media.append(m)
-        parties.append((f"f{i}", f))
-    media[0]["caption"] = texte
-    limite = "----capture" + os.urandom(8).hex()
-    corps = bytearray()
-    for nom, valeur in (("chat_id", chat), ("media", json.dumps(media, ensure_ascii=False))):
-        corps += (f"--{limite}\r\nContent-Disposition: form-data; name=\"{nom}\"\r\n\r\n"
-                  f"{valeur}\r\n").encode()
-    for nom, f in parties:
-        corps += (f"--{limite}\r\nContent-Disposition: form-data; name=\"{nom}\"; "
-                  f"filename=\"{f.name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
-        corps += f.read_bytes() + b"\r\n"
-    corps += f"--{limite}--\r\n".encode()
-    req = urllib.request.Request(f"https://api.telegram.org/bot{jeton}/sendMediaGroup", data=bytes(corps),
-                                 headers={"Content-Type": f"multipart/form-data; boundary={limite}"})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return "telegram ok" if json.load(r).get("ok") else "telegram refusé"
-    except urllib.error.HTTPError as e:
-        return f"telegram ÉCHEC ({e.code} {e.read().decode('utf-8', 'replace')[:200]})"
+def timelapse(images, sortie):
+    """Timelapse (8 images/s, 1920 px) des images d'une journée, envoyé au bot en silence."""
+    liste = sorted(images.glob("*_[1-9].jpg"))
+    if len(liste) < NB_IMAGES * 2:
+        print(f"{len(liste)} images : pas de timelapse")
+        return
+    jour = datetime.strptime(liste[0].name[:10], "%Y-%m-%d")
+    sortie.mkdir(parents=True, exist_ok=True)
+    concat, video = sortie / "images.txt", sortie / f"{liste[0].name[:10]}_timelapse.mp4"
+    concat.write_text("".join(f"file '{p.resolve().as_posix()}'\nduration 0.125\n" for p in liste)
+                      + f"file '{liste[-1].resolve().as_posix()}'\n", encoding="utf-8")
+    subprocess.run([_ffmpeg(), "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(concat),
+                    "-vf", "scale=1920:-2,format=yuv420p", "-r", "25", "-c:v", "libx264", "-preset",
+                    "veryfast", "-crf", "23", "-movflags", "+faststart", str(video)], check=True)
+    concat.unlink()
+    texte = (f"🎞 Timelapse du {JOURS[jour.weekday()]} {jour:%d/%m/%Y} — "
+             f"{len(liste) // NB_IMAGES} captures")
+    etat = telegram("sendVideo", {"caption": texte, "supports_streaming": "true", "width": "1920",
+                                  "height": "960", "disable_notification": "true"}, [("video", video)])
+    print(f"{video.name}  {len(liste)} images  {etat}")
 
 
 def main():
-    """--verifier : n'écrit que capturer=true/false (dans $GITHUB_OUTPUT sous GitHub Actions),
+    """--verifier n'écrit que capturer=true/false (dans $GITHUB_OUTPUT sous GitHub Actions),
     pour n'installer ffmpeg que si une capture est nécessaire."""
-    sortie = Path(sys.argv[sys.argv.index("--sortie") + 1]) if "--sortie" in sys.argv else Path("sortie")
+    arg = sys.argv
+    sortie = Path(arg[arg.index("--sortie") + 1]) if "--sortie" in arg else Path("sortie")
+    if "--timelapse" in arg:
+        return timelapse(Path(arg[arg.index("--timelapse") + 1]), sortie)
+    force = "--force" in arg
     local = datetime.now(timezone.utc).astimezone(PARIS)
-    ok, maree, hauteur = conditions(local)
-    ok = ok or "--force" in sys.argv
-    if "--verifier" in sys.argv or not ok:
-        print(f"{local:%Y-%m-%d %H:%M}  {maree}  -> {'capture' if ok else 'rien à faire'}")
+    ok, texte, mr, mt = conditions(local)
+    ok = ok or force or "--deja-verifie" in arg
+    if "--verifier" in arg or not ok:
+        print(f"{local:%Y-%m-%d %H:%M}  {texte}  -> {'capture' if ok else 'rien à faire'}")
         if "GITHUB_OUTPUT" in os.environ:
             with open(os.environ["GITHUB_OUTPUT"], "a") as f:
                 f.write(f"capturer={'true' if ok else 'false'}\n")
@@ -208,14 +338,23 @@ def main():
         fichiers, etat = capture(sortie, f"{local:%Y-%m-%d_%Hh%M}"), "ok"
     except Exception as e:
         fichiers, etat = [], f"ÉCHEC ({e})"
+    raison = inutile(fichiers[1:]) if fichiers and not force else None
+    if raison:
+        for f in fichiers:
+            f.unlink()
+        fichiers, etat = [], f"jetée ({raison})"
     if fichiers:
-        etat += ", " + envoyer_telegram(fichiers, legende(local, hauteur))
-    ligne = (f"{local:%Y-%m-%d %H:%M:%S}  {maree}  {etat}  "
+        # première capture de la marée (le lancement précédent n'aurait pas capturé) : avec son
+        premiere = not force and not conditions(local - INTERVALLE, houle=False)[0]
+        envoi = [video_telephone(fichiers[0])] + fichiers[1:] if CADRAGE else fichiers
+        etat += ", " + envoyer_album(envoi, legende(local, mr, mt), silencieux=not premiere)
+        etat += ", avec son" if premiere else ", silencieux"
+    ligne = (f"{local:%Y-%m-%d %H:%M:%S}  {texte}  {etat}  "
              f"{json.dumps([f.name for f in fichiers], ensure_ascii=False)}")
     print(ligne)
     with open(sortie / "capture.log", "a", encoding="utf-8") as log:
         log.write(ligne + "\n")
-    if not fichiers:
+    if "ÉCHEC" in etat:                     # capture ou envoi Telegram : alerte côté workflow
         sys.exit(1)
 
 
