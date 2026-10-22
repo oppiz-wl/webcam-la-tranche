@@ -23,7 +23,7 @@ FLUX = "https://ds2-cache.quanteec.com/contents/encodings/live/{source}/master.m
 MAREE = ("https://services.data.shom.fr/b2q8lrcdl4s04cbabsj4nhcb/hdm/spm/wl?harborName={port}"
          "&duration=1&date={jour}&utc=standard&nbWaterLevels=288")   # heure légale, pas de 5 min
 PORT_MAREE = "AIGUILLON_SUR_MER"
-HAUTEUR_MIN = 4.20                  # m au-dessus du zéro des cartes
+HAUTEUR_MIN = 4.00                 # m au-dessus du zéro des cartes
 DUREE_VIDEO = 60                    # s
 NB_IMAGES, ECART = 5, 10            # 5 images espacées de 10 s
 LAT, LON = 46.345, -1.433           # La Tranche-sur-Mer, pour le lever/coucher du soleil

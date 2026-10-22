@@ -1,5 +1,5 @@
 # Toutes les 15 min de 5h à 20h45 UTC (7h-22h45 l'été, 6h-21h45 l'hiver) ; capture.py vérifie
-# lui-même le jour (soleil) et la marée (>= 4,20 m), sinon le lancement s'arrête en ~10 s.
+# lui-même le jour (soleil) et la marée (>= 4,00 m), sinon le lancement s'arrête en ~10 s.
 # Les vidéos et images vont dans une release par jour (onglet « Releases » du dépôt).
 name: Capture webcam La Tranche
 
