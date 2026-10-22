@@ -1,6 +1,7 @@
 # Toutes les 15 min de 5h à 20h45 UTC (7h-22h45 l'été, 6h-21h45 l'hiver) ; capture.py vérifie
 # lui-même le jour (soleil) et la marée (>= 4,00 m), sinon le lancement s'arrête en ~10 s.
-# Les vidéos et images vont dans une release par jour (onglet « Releases » du dépôt).
+# Les vidéos et images vont dans une release par jour (onglet « Releases » du dépôt) et dans
+# la conversation du bot Telegram (secrets TELEGRAM_TOKEN / TELEGRAM_CHAT, voir config_telegram.py).
 name: Capture webcam La Tranche
 
 on:
@@ -47,8 +48,11 @@ jobs:
         if: steps.verif.outputs.capturer == 'true'
         run: echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
 
-      - name: Capture (vidéo 1 min + 5 images)
+      - name: Capture (vidéo 1 min + 5 images) et envoi Telegram
         if: steps.verif.outputs.capturer == 'true'
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT }}
         run: python3 capture.py --sortie sortie --force
 
       - name: Envoi dans la release du jour

@@ -13,8 +13,10 @@ réencodage) et ffmpeg en extrait NB_IMAGES images espacées de ECART secondes.
 
 Sortie : DOSSIER/AAAA-MM-JJ_HHhMM.mp4 et AAAA-MM-JJ_HHhMM_1..5.jpg (heure du lancement ; l'heure
 exacte est incrustée sur l'image), une ligne de journal par lancement dans DOSSIER/capture.log.
+Si TELEGRAM_TOKEN et TELEGRAM_CHAT sont définis, l'album (date, heure, hauteur d'eau en légende)
+est aussi envoyé dans la conversation du bot Telegram (configuration : config_telegram.py).
 """
-import json, math, os, re, shutil, subprocess, sys, time, urllib.request
+import json, math, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -129,18 +131,63 @@ def capture(sortie, nom):
 
 
 def conditions(local):
-    """(capturer ?, description de la marée)."""
+    """(capturer ?, description, hauteur d'eau en m ou None si le SHOM ne répond pas)."""
     maintenant = local.astimezone(timezone.utc)
     lever, coucher = soleil(local.date())
-    if not (lever - MARGE <= maintenant <= coucher + MARGE):
-        return False, "nuit"
+    jour = lever - MARGE <= maintenant <= coucher + MARGE
     try:
         hauteur = hauteur_eau(local)
-    except Exception as e:                  # SHOM indisponible : on capture quand même
-        return True, f"marée inconnue ({e})"
+    except Exception as e:                  # SHOM indisponible : on capture quand même (de jour)
+        return jour, f"{'jour' if jour else 'nuit'}, marée inconnue ({e})", None
+    texte = f"{'jour' if jour else 'nuit'}, marée {hauteur:.2f} m"
     if hauteur < HAUTEUR_MIN:
-        return False, f"marée {hauteur:.2f} m < {HAUTEUR_MIN:.2f} m"
-    return True, f"marée {hauteur:.2f} m"
+        return False, f"{texte} < {HAUTEUR_MIN:.2f} m", hauteur
+    return jour, texte, hauteur
+
+
+JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+
+
+def legende(local, hauteur):
+    eau = f"{hauteur:.2f}".replace(".", ",") + " m" if hauteur is not None else "inconnue"
+    return (f"📍 La Tranche-sur-Mer — embarcadère\n"
+            f"🗓 {JOURS[local.weekday()]} {local:%d/%m/%Y} à {local:%Hh%M}\n"
+            f"🌊 Hauteur d'eau : {eau} (SHOM, L'Aiguillon-sur-Mer)")
+
+
+def envoyer_telegram(fichiers, texte):
+    """Vidéo + images en un seul album dans la conversation du bot (secrets TELEGRAM_TOKEN et
+    TELEGRAM_CHAT). Formulaire multipart écrit à la main pour rester sans dépendance."""
+    jeton, chat = os.environ.get("TELEGRAM_TOKEN"), os.environ.get("TELEGRAM_CHAT")
+    if not (jeton and chat):
+        return "telegram non configuré"
+    media, parties = [], []
+    for i, f in enumerate(fichiers):
+        if f.suffix == ".mp4":
+            m = {"type": "video", "media": f"attach://f{i}", "supports_streaming": True,
+                 "width": 3712, "height": 1856, "duration": DUREE_VIDEO}
+        else:
+            m = {"type": "photo", "media": f"attach://f{i}"}
+        media.append(m)
+        parties.append((f"f{i}", f))
+    media[0]["caption"] = texte
+    limite = "----capture" + os.urandom(8).hex()
+    corps = bytearray()
+    for nom, valeur in (("chat_id", chat), ("media", json.dumps(media, ensure_ascii=False))):
+        corps += (f"--{limite}\r\nContent-Disposition: form-data; name=\"{nom}\"\r\n\r\n"
+                  f"{valeur}\r\n").encode()
+    for nom, f in parties:
+        corps += (f"--{limite}\r\nContent-Disposition: form-data; name=\"{nom}\"; "
+                  f"filename=\"{f.name}\"\r\nContent-Type: application/octet-stream\r\n\r\n").encode()
+        corps += f.read_bytes() + b"\r\n"
+    corps += f"--{limite}--\r\n".encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{jeton}/sendMediaGroup", data=bytes(corps),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={limite}"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return "telegram ok" if json.load(r).get("ok") else "telegram refusé"
+    except urllib.error.HTTPError as e:
+        return f"telegram ÉCHEC ({e.code} {e.read().decode('utf-8', 'replace')[:200]})"
 
 
 def main():
@@ -148,7 +195,7 @@ def main():
     pour n'installer ffmpeg que si une capture est nécessaire."""
     sortie = Path(sys.argv[sys.argv.index("--sortie") + 1]) if "--sortie" in sys.argv else Path("sortie")
     local = datetime.now(timezone.utc).astimezone(PARIS)
-    ok, maree = conditions(local)
+    ok, maree, hauteur = conditions(local)
     ok = ok or "--force" in sys.argv
     if "--verifier" in sys.argv or not ok:
         print(f"{local:%Y-%m-%d %H:%M}  {maree}  -> {'capture' if ok else 'rien à faire'}")
@@ -161,6 +208,8 @@ def main():
         fichiers, etat = capture(sortie, f"{local:%Y-%m-%d_%Hh%M}"), "ok"
     except Exception as e:
         fichiers, etat = [], f"ÉCHEC ({e})"
+    if fichiers:
+        etat += ", " + envoyer_telegram(fichiers, legende(local, hauteur))
     ligne = (f"{local:%Y-%m-%d %H:%M:%S}  {maree}  {etat}  "
              f"{json.dumps([f.name for f in fichiers], ensure_ascii=False)}")
     print(ligne)
