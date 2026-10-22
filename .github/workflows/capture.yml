@@ -1,6 +1,6 @@
 # Lancements toutes les 15 min selon la saison (heures UTC, pour couvrir lever - 30 min à
 # coucher + 30 min) et toutes les 20 min de mai à août, pour rester sous les 2 000 min gratuites
-# par mois d'un dépôt privé. capture.py vérifie lui-même le jour (soleil), la marée (>= 4,00 m) et la houle (>= 1 m),
+# par mois d'un dépôt privé. capture.py vérifie lui-même le jour (soleil), la marée (>= 4,00 m) et les vagues (>= 1 m),
 # sinon le lancement s'arrête en ~10 s. Les vidéos et images vont dans une release par jour
 # (onglet « Releases ») et au bot Telegram (secrets TELEGRAM_TOKEN / TELEGRAM_CHAT, voir
 # config_telegram.py), qui prévient aussi si les captures échouent puis quand elles reprennent.

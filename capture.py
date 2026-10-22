@@ -8,8 +8,8 @@
 
 Lancé par GitHub Actions (.github/workflows/capture.yml et timelapse.yml), ou à la main.
 Conditions : il fait jour (lever - 30 min à coucher + 30 min), la hauteur d'eau SHOM à
-L'Aiguillon-sur-Mer (port de référence le plus proche) atteint HAUTEUR_MIN et la houle Open-Meteo
-atteint HOULE_MIN (si Open-Meteo ne répond pas, on capture quand même).
+L'Aiguillon-sur-Mer (port de référence le plus proche) atteint HAUTEUR_MIN et la hauteur des
+vagues Open-Meteo atteint HOULE_MIN (si Open-Meteo ne répond pas, on capture quand même).
 
 La playlist HLS garde les ~144 dernières secondes du direct : on télécharge les derniers segments
 (12 s chacun) au lieu d'attendre, on les assemble en une vidéo d'une minute (sans réencodage) et
@@ -37,7 +37,7 @@ VENT = ("https://api.open-meteo.com/v1/forecast?latitude=46.345&longitude=-1.433
         "&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m")
 PORT_MAREE = "AIGUILLON_SUR_MER"
 HAUTEUR_MIN = 4.00                  # m au-dessus du zéro des cartes
-HOULE_MIN = 1.0                     # m de houle (Open-Meteo) ; None = pas de condition de houle
+HOULE_MIN = 1.0                     # m de vagues (Open-Meteo) ; None = pas de condition
 CADRAGE = None                      # (x, y, largeur, hauteur) en fractions de l'image : vidéo
                                     # recadrée 1280 px pour le téléphone ; None = vidéo entière
 DUREE_VIDEO = 60                    # s
@@ -143,8 +143,8 @@ def conditions(local, houle=True):
             return False, f"{texte} < {HAUTEUR_MIN:.2f} m", mr, None
     mt = meteo() if houle and jour else None
     if mt and HOULE_MIN is not None:
-        texte += f", houle {mt['houle']:.1f} m"
-        if mt["houle"] < HOULE_MIN:
+        texte += f", vagues {mt['vagues']:.1f} m"
+        if mt["vagues"] < HOULE_MIN:
             return False, f"{texte} < {HOULE_MIN:.1f} m", mr, mt
     return jour, texte, mr, mt
 
