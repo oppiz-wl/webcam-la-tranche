@@ -16,8 +16,11 @@ La playlist HLS garde les ~144 dernières secondes du direct : on télécharge l
 ffmpeg en extrait NB_IMAGES images espacées de ECART secondes. Une capture inutile (image noire ou
 figée) est jetée.
 
-Sortie : DOSSIER/AAAA-MM-JJ_HHhMM.mp4 et AAAA-MM-JJ_HHhMM_1..5.jpg (heure du lancement ; l'heure
-exacte est incrustée sur l'image), une ligne de journal par lancement dans DOSSIER/capture.log.
+La caméra filme par clips d'environ 2 min 24 s, parfois espacés : on prend le clip en cours ou le
+dernier terminé de moins de 30 min ; un clip déjà dans la release du jour n'est pas renvoyé.
+
+Sortie : DOSSIER/AAAA-MM-JJ_HHhMM.mp4 et AAAA-MM-JJ_HHhMM_1..5.jpg (heure du clip ; l'heure exacte
+est incrustée sur l'image), une ligne de journal par lancement dans DOSSIER/capture.log.
 Si TELEGRAM_TOKEN et TELEGRAM_CHAT sont définis, l'album (date, marée, vagues, vent en légende)
 est envoyé au bot Telegram (configuration : config_telegram.py) ; seule la première capture
 d'une marée fait sonner le téléphone, les suivantes (et les tests --force) arrivent en silence.
@@ -43,6 +46,8 @@ CADRAGE = None                      # (x, y, largeur, hauteur) en fractions de l
 DUREE_VIDEO = 60                    # s
 NB_IMAGES, ECART = 5, 10            # 5 images espacées de 10 s
 INTERVALLE = timedelta(minutes=15)  # écart entre deux lancements (première capture d'une marée)
+FRAICHEUR = timedelta(minutes=30)   # âge maximal du dernier clip terminé de la caméra
+PANNE = timedelta(hours=3)          # au-delà, l'absence de clip est signalée comme une panne
 LAT, LON = 46.345, -1.433           # La Tranche-sur-Mer, pour le lever/coucher du soleil
 MARGE = timedelta(minutes=30)
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://maree.shom.fr/"}
@@ -221,52 +226,82 @@ def source_du_flux():
     return m.group(1)
 
 
+class PasDeClip(Exception):
+    """Rien de nouveau à capturer, sans que ce soit une panne (entre deux clips de la caméra)."""
+
+
 def derniers_segments(master_url, duree):
-    """URL de l'init et des derniers segments couvrant `duree` s. Juste après un redémarrage du
-    flux la playlist est courte : on attend qu'elle se remplisse (2 min au plus). Une playlist
-    terminée et vide veut dire que la caméra ne diffuse plus : échec immédiat."""
-    master = _get(master_url)
-    variante = [l for l in master.splitlines() if l and not l.startswith("#")][0]
+    """(URL de l'init, URL des derniers segments couvrant `duree` s, début du premier en UTC).
+    La caméra filme par clips d'environ 2 min 24 s : on prend le clip en cours, ou le dernier
+    terminé s'il date de moins de FRAICHEUR. Un clip en cours trop court (redémarrage) : on attend
+    qu'il se remplisse (2 min au plus)."""
+    maintenant = datetime.now(timezone.utc)
+    variantes = [l for l in _get(master_url).splitlines() if l and not l.startswith("#")]
+    if not variantes:
+        raise PasDeClip("aucun clip disponible (playlist principale vide)")
     base = master_url.rsplit("/", 1)[0] + "/"
     for _ in range(12):
-        playlist = _get(base + variante)
-        segs, longueur = [], 0
+        playlist = _get(base + variantes[0])
+        segs, longueur, date = [], 0, None
         for l in playlist.splitlines():
             if l.startswith("#EXTINF:"):
                 longueur = float(l[8:].split(",")[0])
+            elif l.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
+                date = datetime.fromisoformat(l.split(":", 1)[1].replace("Z", "+00:00").replace("+0000", "+00:00"))
             elif l and not l.startswith("#"):
-                segs.append((base + l, longueur))
-        if not segs and "#EXT-X-ENDLIST" in playlist:
-            raise RuntimeError("la webcam ne diffuse plus (flux arrêté)")
+                segs.append((base + l, longueur, date))
+        termine = "#EXT-X-ENDLIST" in playlist
+        if not segs:
+            raise PasDeClip("aucun clip disponible (playlist vide)")
+        if termine and segs[-1][2]:
+            age = maintenant - segs[-1][2] - timedelta(seconds=segs[-1][1])
+            if age > PANNE:             # de jour, plus aucun clip depuis des heures : panne
+                raise RuntimeError(f"aucun clip depuis {age.total_seconds() / 3600:.1f} h")
+            if age > FRAICHEUR:
+                raise PasDeClip(f"pas de nouveau clip depuis {age.total_seconds() / 60:.0f} min")
         choisis, total = [], 0
-        for url, lg in reversed(segs):
-            choisis.insert(0, url)
-            total += lg
+        for seg in reversed(segs):
+            choisis.insert(0, seg)
+            total += seg[1]
             if total >= duree - 0.5:
                 init = re.search(r'#EXT-X-MAP:URI="([^"]+)"', playlist).group(1)
-                return base + init, choisis
+                return base + init, [u for u, _, _ in choisis], choisis[0][2] or maintenant
+        if termine:
+            raise PasDeClip(f"clip trop court ({total:.0f} s)")
         time.sleep(12)
     raise RuntimeError(f"seulement {total:.0f} s disponibles dans la playlist")
 
 
-def capture(sortie, nom):
-    init, segs = derniers_segments(FLUX.format(source=source_du_flux()), DUREE_VIDEO)
-    brut, video = sortie / f"{nom}_brut.mp4", sortie / f"{nom}.mp4"
-    with open(brut, "wb") as f:             # init + fragments = MP4 fragmenté
-        f.write(_get(init, True))
-        for url in segs:
-            f.write(_get(url, True))
-    # copie sans réencodage : remet le temps à zéro (le brut garde l'horloge du direct)
-    subprocess.run([_ffmpeg(), "-v", "error", "-y", "-i", str(brut), "-c", "copy",
-                    "-movflags", "+faststart", str(video)], check=True)
-    brut.unlink()
+def capture(sortie, deja=()):
+    """(fichiers, heure locale du clip). Nom des fichiers = heure du clip, pour reconnaître un clip
+    déjà envoyé (`deja` : noms des fichiers de la release du jour)."""
+    for essai in (1, 2):                    # 2e essai si le flux redémarrait pendant le téléchargement
+        init, segs, debut = derniers_segments(FLUX.format(source=source_du_flux()), DUREE_VIDEO)
+        heure = debut.astimezone(PARIS)
+        nom = f"{heure:%Y-%m-%d_%Hh%M}"
+        if f"{nom}.mp4" in deja:
+            raise PasDeClip(f"clip de {heure:%Hh%M} déjà envoyé")
+        brut, video = sortie / f"{nom}_brut.mp4", sortie / f"{nom}.mp4"
+        with open(brut, "wb") as f:         # init + fragments = MP4 fragmenté
+            f.write(_get(init, True))
+            for url in segs:
+                f.write(_get(url, True))
+        # copie sans réencodage : remet le temps à zéro (le brut garde l'horloge du direct)
+        r = subprocess.run([_ffmpeg(), "-v", "error", "-y", "-i", str(brut), "-c", "copy",
+                            "-movflags", "+faststart", str(video)], capture_output=True, text=True)
+        brut.unlink()
+        if r.returncode == 0:
+            break
+        if essai == 2:
+            raise RuntimeError(f"vidéo illisible ({r.stderr.strip()[-150:]})")
+        time.sleep(15)
     fichiers = [video]
     for i in range(NB_IMAGES):
         image = sortie / f"{nom}_{i + 1}.jpg"
         subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", str(i * ECART), "-i", str(video),
                         "-frames:v", "1", "-q:v", "2", str(image)], check=True)
         fichiers.append(image)
-    return fichiers
+    return fichiers, heure
 
 
 def video_telephone(video):
@@ -337,8 +372,12 @@ def main():
                 f.write(f"capturer={'true' if ok else 'false'}\n")
         return
     sortie.mkdir(parents=True, exist_ok=True)
+    deja = os.environ.get("DEJA_ENVOYES", "").split()
+    heure = local
     try:
-        fichiers, etat = capture(sortie, f"{local:%Y-%m-%d_%Hh%M}"), "ok"
+        (fichiers, heure), etat = capture(sortie, deja), "ok"
+    except PasDeClip as e:
+        fichiers, etat = [], f"rien de nouveau ({e})"
     except Exception as e:
         fichiers, etat = [], f"ÉCHEC ({e})"
     raison = inutile(fichiers[1:]) if fichiers and not force else None
@@ -350,8 +389,11 @@ def main():
         # première capture de la marée (le lancement précédent n'aurait pas capturé) : avec son
         premiere = not force and not conditions(local - INTERVALLE, houle=False)[0]
         envoi = [video_telephone(fichiers[0])] + fichiers[1:] if CADRAGE else fichiers
-        etat += ", " + envoyer_album(envoi, legende(local, mr, mt), silencieux=not premiere)
+        etat += ", " + envoyer_album(envoi, legende(heure, mr, mt), silencieux=not premiere)
         etat += ", avec son" if premiere else ", silencieux"
+    if fichiers and "GITHUB_OUTPUT" in os.environ:   # pour le message de reprise après une panne
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+            f.write("envoye=true\n")
     ligne = (f"{local:%Y-%m-%d %H:%M:%S}  {texte}  {etat}  "
              f"{json.dumps([f.name for f in fichiers], ensure_ascii=False)}")
     print(ligne)
