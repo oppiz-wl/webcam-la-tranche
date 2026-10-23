@@ -223,7 +223,8 @@ def source_du_flux():
 
 def derniers_segments(master_url, duree):
     """URL de l'init et des derniers segments couvrant `duree` s. Juste après un redémarrage du
-    flux la playlist est courte : on attend qu'elle se remplisse (2 min au plus)."""
+    flux la playlist est courte : on attend qu'elle se remplisse (2 min au plus). Une playlist
+    terminée et vide veut dire que la caméra ne diffuse plus : échec immédiat."""
     master = _get(master_url)
     variante = [l for l in master.splitlines() if l and not l.startswith("#")][0]
     base = master_url.rsplit("/", 1)[0] + "/"
@@ -235,6 +236,8 @@ def derniers_segments(master_url, duree):
                 longueur = float(l[8:].split(",")[0])
             elif l and not l.startswith("#"):
                 segs.append((base + l, longueur))
+        if not segs and "#EXT-X-ENDLIST" in playlist:
+            raise RuntimeError("la webcam ne diffuse plus (flux arrêté)")
         choisis, total = [], 0
         for url, lg in reversed(segs):
             choisis.insert(0, url)

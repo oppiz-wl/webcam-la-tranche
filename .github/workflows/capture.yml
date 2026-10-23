@@ -70,21 +70,25 @@ jobs:
           gh release view "$jour" >/dev/null 2>&1 || gh release create "$jour" --title "Captures du $jour" --notes ""
           gh release upload "$jour" sortie/*.mp4 sortie/*.jpg --clobber
 
-      # un seul message à la première panne, puis un autre quand ça repart
+      # un seul message à la première panne, puis un autre quand une capture réussit de nouveau ;
+      # l'état « en panne » est le tag « panne » du dépôt (les lancements sans capture n'y touchent pas)
       - name: Alerte Telegram (panne / reprise)
-        if: always()
+        if: always() && (steps.verif.outputs.capturer == 'true' || job.status == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT }}
           ETAT: ${{ job.status }}
         run: |
-          precedent=$(gh run list -R "$GITHUB_REPOSITORY" -w capture.yml --status completed -L 1 \
-            --json conclusion -q '.[0].conclusion')
+          tag="repos/$GITHUB_REPOSITORY/git/refs/tags/panne"
+          en_panne=false
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/panne" >/dev/null 2>&1 && en_panne=true
           lien="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          if [ "$ETAT" = failure ] && [ "$precedent" != failure ]; then
+          if [ "$ETAT" = failure ] && [ "$en_panne" = false ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/panne -f sha="$GITHUB_SHA" >/dev/null
             texte="⚠️ Webcam La Tranche : la capture a échoué ($lien). Pas d'autre message tant que ça ne repart pas."
-          elif [ "$ETAT" = success ] && [ "$precedent" = failure ]; then
+          elif [ "$ETAT" = success ] && [ "$en_panne" = true ]; then
+            gh api -X DELETE "$tag"
             texte="✅ Webcam La Tranche : les captures fonctionnent de nouveau."
           else
             exit 0
