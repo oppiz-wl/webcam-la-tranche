@@ -71,7 +71,7 @@ jobs:
           ls sortie/*.jpg >/dev/null 2>&1 || exit 0   # capture jetée (image noire ou figée)
           jour=$(TZ=Europe/Paris date +%F)
           gh release view "$jour" >/dev/null 2>&1 || gh release create "$jour" --title "Captures du $jour" --notes ""
-          gh release upload "$jour" sortie/*.mp4 sortie/*.jpg --clobber
+          gh release upload "$jour" $(ls sortie/*.mp4 sortie/*.jpg 2>/dev/null) --clobber   # image seule possible (secours)
 
       # un seul message à la première panne, puis un autre quand un clip est de nouveau envoyé ;
       # l'état « en panne » est le tag « panne » du dépôt (les lancements sans capture n'y touchent pas)
