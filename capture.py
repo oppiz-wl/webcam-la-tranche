@@ -158,9 +158,12 @@ def conditions(local, houle=True):
     return jour, texte, mr, mt
 
 
-def legende(local, mr, mt):
+def legende(local, mr, mt, diffusion=None):
     lignes = ["📍 La Tranche-sur-Mer — embarcadère",
               f"🗓 {JOURS[local.weekday()]} {local:%d/%m/%Y} à {local:%Hh%M}"]
+    if diffusion and diffusion - local > timedelta(minutes=5):
+        retard = round((diffusion - local).total_seconds() / 60)
+        lignes.append(f"⏱ Diffusé par la caméra avec {retard} min de retard")
     if mr:
         ligne = f"🌊 Marée {'montante' if mr['montante'] else 'descendante'} : {_num(mr['hauteur'], 2)} m"
         if mr["pm"]:
@@ -288,16 +291,59 @@ def segments_disponibles(source, perime=False):
     raise erreur
 
 
+CHIFFRES = json.loads((Path(__file__).parent / "chiffres.json").read_text(encoding="utf-8"))
+ZONE_L, ZONE_H, GX, GY = 900, 90, 10, 16   # zone de l'heure incrustée (en haut à gauche), grille
+
+
+def heure_incrustee(image):
+    """Heure de prise de vue lue sur l'image (« AAAA-MM-JJ HH:MM:SS » incrusté par la caméra), par
+    comparaison des chiffres à des modèles (chiffres.json) ; None si illisible. La caméra diffuse
+    parfois ses clips avec beaucoup de retard : l'heure du flux n'est pas celle de la prise de vue."""
+    f = subprocess.run([_ffmpeg(), "-v", "error", "-i", str(image), "-vf",
+                        f"crop={ZONE_L}:{ZONE_H}:0:0,format=gray", "-f", "rawvideo", "-"],
+                       capture_output=True).stdout
+    if len(f) < ZONE_L * ZONE_H:
+        return None
+    blanc = [[f[y * ZONE_L + x] > 200 for x in range(ZONE_L)] for y in range(ZONE_H)]
+    colonnes = [any(blanc[y][x] for y in range(ZONE_H)) for x in range(ZONE_L)]
+    texte, debut = "", None
+    for x in range(ZONE_L + 1):
+        allume = x < ZONE_L and colonnes[x]
+        if allume and debut is None:
+            debut = x
+        if allume or debut is None:
+            continue
+        x0, x1, debut = debut, x, None
+        lignes = [y for y in range(ZONE_H) if any(blanc[y][x0:x1])]
+        y0, y1 = lignes[0], lignes[-1] + 1
+        if not (36 <= y1 - y0 <= 48 and 10 <= x1 - x0 <= 32):    # « - », « : », taches du ciel
+            continue
+        v = []
+        for gy in range(GY):
+            for gx in range(GX):
+                xa, xb = x0 + (x1 - x0) * gx // GX, x0 + (x1 - x0) * (gx + 1) // GX
+                ya, yb = y0 + (y1 - y0) * gy // GY, y0 + (y1 - y0) * (gy + 1) // GY
+                xb, yb = max(xb, xa + 1), max(yb, ya + 1)
+                v.append(round(sum(blanc[y][x] for y in range(ya, yb) for x in range(xa, xb))
+                               / ((xb - xa) * (yb - ya)) * 9))
+        texte += min(CHIFFRES, key=lambda k: sum(abs(int(a) - b) for a, b in zip(CHIFFRES[k][1], v))
+                     + 3 * abs(CHIFFRES[k][0] - (x1 - x0)))
+    try:
+        heure = datetime.strptime(texte, "%Y%m%d%H%M%S").replace(
+            tzinfo=datetime.now(timezone.utc).astimezone(PARIS).tzinfo)
+    except ValueError:
+        return None
+    maintenant = datetime.now(timezone.utc).astimezone(PARIS)
+    return heure if maintenant - timedelta(days=2) < heure < maintenant + timedelta(minutes=5) else None
+
+
 def capture(sortie, deja=(), perime=False):
-    """(fichiers, heure locale du clip). Nom des fichiers = heure du clip, pour reconnaître un clip
-    déjà envoyé (`deja` : noms des fichiers de la release du jour)."""
+    """(fichiers, heure de prise de vue, heure de diffusion), en heure locale. Nom des fichiers =
+    heure de prise de vue (lue sur l'image, sinon celle du flux), pour reconnaître un clip déjà
+    envoyé (`deja` : noms des fichiers de la release du jour)."""
+    brut, video = sortie / "en_cours_brut.mp4", sortie / "en_cours.mp4"
     for essai in (1, 2):                    # 2e essai si le flux redémarrait pendant le téléchargement
         init, segs, debut = segments_disponibles(source_du_flux(), perime)
-        heure = debut.astimezone(PARIS)
-        nom = f"{heure:%Y-%m-%d_%Hh%M}"
-        if f"{nom}.mp4" in deja:
-            raise DejaEnvoye(f"clip de {heure:%Hh%M} déjà envoyé")
-        brut, video = sortie / f"{nom}_brut.mp4", sortie / f"{nom}.mp4"
         with open(brut, "wb") as f:         # init + fragments = MP4 fragmenté
             f.write(_get(init, True))
             for url in segs:
@@ -311,13 +357,22 @@ def capture(sortie, deja=(), perime=False):
         if essai == 2:
             raise RuntimeError(f"vidéo illisible ({r.stderr.strip()[-150:]})")
         time.sleep(15)
-    fichiers = [video]
+    images = []
     for i in range(NB_IMAGES):
-        image = sortie / f"{nom}_{i + 1}.jpg"
+        image = sortie / f"en_cours_{i + 1}.jpg"
         subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", str(i * ECART), "-i", str(video),
                         "-frames:v", "1", "-q:v", "2", str(image)], check=True)
-        fichiers.append(image)
-    return fichiers, heure
+        images.append(image)
+    diffusion = debut.astimezone(PARIS)
+    heure = heure_incrustee(images[0]) or diffusion
+    nom = f"{heure:%Y-%m-%d_%Hh%M}"
+    if f"{nom}.mp4" in deja:
+        for f in [video] + images:
+            f.unlink()
+        raise DejaEnvoye(f"clip de {heure:%Hh%M} déjà envoyé")
+    fichiers = [video.replace(sortie / f"{nom}.mp4")]
+    fichiers += [im.replace(sortie / f"{nom}_{i + 1}.jpg") for i, im in enumerate(images)]
+    return fichiers, heure, diffusion
 
 
 def video_telephone(video):
@@ -388,7 +443,7 @@ def secours(sortie, deja, local, mr, mt, raison):
     release du jour et `deja` les reconnaît). (fichiers, état)."""
     try:
         try:
-            (fichiers, heure), quoi = capture(sortie, deja, perime=True), "Dernier clip"
+            (fichiers, heure, _), quoi = capture(sortie, deja, perime=True), "Dernier clip"
         except DejaEnvoye:
             raise
         except PasDeClip:
@@ -426,9 +481,9 @@ def main():
         return
     sortie.mkdir(parents=True, exist_ok=True)
     deja = os.environ.get("DEJA_ENVOYES", "").split()
-    heure, envoye_secours = local, False
+    heure, diffusion, envoye_secours = local, None, False
     try:
-        (fichiers, heure), etat = capture(sortie, deja), "ok"
+        (fichiers, heure, diffusion), etat = capture(sortie, deja), "ok"
     except DejaEnvoye as e:
         fichiers, etat = [], f"rien de nouveau ({e})"
     except PasDeClip as e:
@@ -446,7 +501,7 @@ def main():
         # première capture de la marée (le lancement précédent n'aurait pas capturé) : avec son
         premiere = not force and not conditions(local - INTERVALLE, houle=False)[0]
         envoi = [video_telephone(fichiers[0])] + fichiers[1:] if CADRAGE else fichiers
-        etat += ", " + envoyer_album(envoi, legende(heure, mr, mt), silencieux=not premiere)
+        etat += ", " + envoyer_album(envoi, legende(heure, mr, mt, diffusion), silencieux=not premiere)
         etat += ", avec son" if premiere else ", silencieux"
     if fichiers and not envoye_secours and "GITHUB_OUTPUT" in os.environ:   # pour le message de reprise après une panne
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:
