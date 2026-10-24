@@ -30,7 +30,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PAGE = "https://pv.viewsurf.com/2094/La-Tranche-sur-mer-Embarcadere"
-FLUX = "https://ds2-cache.quanteec.com/contents/encodings/live/{source}/master.m3u8"
+FLUX = "https://{hote}.quanteec.com/contents/encodings/live/{source}/master.m3u8"
+HOTES = ["ds2-cache", "ds1-cache"]   # le lecteur du site passe de l'un à l'autre
 SHOM = "https://services.data.shom.fr/b2q8lrcdl4s04cbabsj4nhcb/hdm/spm/"
 MAREE = SHOM + "wl?harborName={port}&duration=1&date={jour}&utc=standard&nbWaterLevels=288"
 COEFF = SHOM + "coeff?harborName={port}&duration=1&date={jour}&utc=1&correlation=1"
@@ -272,11 +273,21 @@ def derniers_segments(master_url, duree):
     raise RuntimeError(f"seulement {total:.0f} s disponibles dans la playlist")
 
 
+def segments_disponibles(source):
+    """derniers_segments() sur le premier serveur de HOTES qui a un clip."""
+    for hote in HOTES:
+        try:
+            return derniers_segments(FLUX.format(hote=hote, source=source), DUREE_VIDEO)
+        except PasDeClip as e:
+            erreur = e
+    raise erreur
+
+
 def capture(sortie, deja=()):
     """(fichiers, heure locale du clip). Nom des fichiers = heure du clip, pour reconnaître un clip
     déjà envoyé (`deja` : noms des fichiers de la release du jour)."""
     for essai in (1, 2):                    # 2e essai si le flux redémarrait pendant le téléchargement
-        init, segs, debut = derniers_segments(FLUX.format(source=source_du_flux()), DUREE_VIDEO)
+        init, segs, debut = segments_disponibles(source_du_flux())
         heure = debut.astimezone(PARIS)
         nom = f"{heure:%Y-%m-%d_%Hh%M}"
         if f"{nom}.mp4" in deja:
