@@ -1,0 +1,57 @@
+# Enregistrement ponctuel d'un long extrait du flux d'une webcam (pour étudier le tour de la caméra :
+# positions, zooms), déposé dans la release « analyse-<webcam> ». Lancé à la main, ou une fois par la
+# planification ci-dessous (à retirer après usage).
+name: Enregistrement pour analyse
+
+on:
+  schedule:
+    - cron: "0 9 6 11 *"            # 6 novembre, 10h heure de Paris : tour de la Coubre de jour
+  workflow_dispatch:
+    inputs:
+      webcam:
+        description: "Identifiant de la webcam (voir WEBCAMS dans capture.py)"
+        type: string
+        default: "coubre"
+      minutes:
+        description: "Durée en minutes"
+        type: string
+        default: "12"
+
+permissions:
+  contents: write
+
+jobs:
+  enregistrement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      WEBCAM: ${{ inputs.webcam || 'coubre' }}
+      MINUTES: ${{ inputs.minutes || '12' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: ffmpeg en cache
+        id: cache-ffmpeg
+        uses: actions/cache@v6
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-btbn-linux64
+
+      - name: Télécharger ffmpeg
+        if: steps.cache-ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ffmpeg
+          curl -sSfL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            | tar -xJ -C ~/ffmpeg --strip-components=2 --wildcards '*/bin/ffmpeg'
+
+      - name: Enregistrement du direct
+        run: |
+          export PATH="$HOME/ffmpeg:$PATH"
+          url=$(python3 -c "import capture as c; cam = next(w for w in c.WEBCAMS if w['id'] == '$WEBCAM'); print(c.FLUX.format(hote=c.HOTES[0], source=c.source_du_flux(cam)))")
+          nom="${WEBCAM}_$(TZ=Europe/Paris date +%F_%Hh%M)_${MINUTES}min.mp4"
+          ffmpeg -v error -i "$url" -t $((MINUTES * 60)) -c copy -movflags +faststart "$nom"
+          ls -l "$nom"
+          tag="analyse-$WEBCAM"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --title "Analyse $WEBCAM" --notes "Extraits longs du flux, pour étudier le tour de la caméra."
+          gh release upload "$tag" "$nom" --clobber
