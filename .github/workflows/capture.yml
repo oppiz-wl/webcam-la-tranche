@@ -1,8 +1,9 @@
 # Lancé de l'extérieur par cron-job.org (tâche « Webcam La Tranche » : toutes les 15 min de 7h à
 # 21h45 heure de Paris, POST sur l'API workflow_dispatch avec un jeton limité à ce dépôt), car la
 # planification de GitHub prenait jusqu'à 40 min de retard. 60 lancements/jour, sous les 2 000 min
-# gratuites par mois d'un dépôt privé. capture.py vérifie lui-même le jour (soleil), la marée
-# (>= 4,00 m) et les vagues (>= 1 m), sinon le lancement s'arrête en ~10 s. Les vidéos et images
+# gratuites par mois d'un dépôt privé. Chaque lancement traite toutes les webcams de capture.py
+# (WEBCAMS) ; capture.py vérifie pour chacune le jour (soleil), la marée et les vagues, sinon le
+# lancement s'arrête en ~10 s. Les vidéos et images
 # vont dans une release par jour (onglet « Releases ») et au bot Telegram (secrets TELEGRAM_TOKEN /
 # TELEGRAM_CHAT, voir config_telegram.py), qui prévient aussi si les captures échouent puis quand
 # elles reprennent.
@@ -12,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Capturer même la nuit ou à marée basse, sans filtre (test)"
+        description: "Capturer toutes les webcams même la nuit ou à marée basse, sans filtre (test)"
         type: boolean
         default: false
 
@@ -61,7 +62,7 @@ jobs:
         run: |
           # fichiers déjà dans la release du jour : un clip déjà envoyé n'est pas renvoyé
           export DEJA_ENVOYES="$(gh release view "$(TZ=Europe/Paris date +%F)" --json assets -q '.assets[].name' 2>/dev/null)"
-          python3 capture.py --sortie sortie --deja-verifie ${{ inputs.force && '--force' || '' }}
+          python3 capture.py --sortie sortie ${{ inputs.force && '--force' || '' }}
 
       - name: Envoi dans la release du jour
         if: steps.verif.outputs.capturer == 'true'
