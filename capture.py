@@ -20,7 +20,8 @@ figée) est jetée.
 La caméra de La Tranche filme par clips d'environ 2 min 24 s, parfois espacés : on prend le clip en cours ou le
 dernier terminé de moins de 30 min ; un clip déjà dans la release du jour n'est pas renvoyé. S'il n'y
 a pas de clip récent alors que la marée est bonne, on envoie le dernier clip encore en ligne, sinon la
-dernière image fixe de Viewsurf, avec une alerte (une seule fois par clip ou image).
+dernière image fixe de Viewsurf, avec une alerte (une seule fois par clip ou image, même sur
+plusieurs jours : le workflow garde la trace des secours envoyés dans des tags envoye-NOM).
 
 Sortie : DOSSIER/ID_AAAA-MM-JJ_HHhMM.mp4 et ID_AAAA-MM-JJ_HHhMM_1..5.jpg (heure de prise de vue,
 lue sur l'image quand la caméra l'incruste), une ligne de journal par lancement dans DOSSIER/capture.log.
@@ -355,7 +356,8 @@ def heure_incrustee(image):
 def capture(cam, sortie, deja=(), perime=False):
     """(fichiers, heure de prise de vue, heure de diffusion, taille), en heure locale. Nom des
     fichiers = ID + heure de prise de vue (lue sur l'image, sinon celle du flux), pour reconnaître
-    un clip déjà envoyé (`deja` : noms des fichiers de la release du jour)."""
+    un clip déjà envoyé (`deja` : noms des fichiers de la release du jour et des secours déjà
+    envoyés)."""
     brut, video = sortie / "en_cours_brut.mp4", sortie / "en_cours.mp4"
     for essai in (1, 2):                    # 2e essai si le flux redémarrait pendant le téléchargement
         init, segs, debut, taille = segments_disponibles(source_du_flux(cam), perime)
@@ -497,6 +499,9 @@ def traiter(cam, local, sortie, deja, force):
         # marée bonne mais pas de clip récent : dernier clip ou dernière image + alerte
         fichiers, etat = secours(cam, sortie, deja, local, mr, mt, f"pas de clip récent ({e})", force)
         envoye_secours = True
+        if fichiers:                        # mémorisé par le workflow (tag envoye-NOM) : jamais renvoyé
+            with open(sortie / "secours.txt", "a", encoding="utf-8") as f:
+                f.write(fichiers[0].name + "\n")
     except Exception as e:
         fichiers, etat = [], f"ÉCHEC ({e})"
     raison = inutile(fichiers[1:]) if fichiers and not force and not envoye_secours else None

@@ -61,14 +61,22 @@ jobs:
           TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT }}
         run: |
           # fichiers déjà dans la release du jour : un clip déjà envoyé n'est pas renvoyé
-          export DEJA_ENVOYES="$(gh release view "$(TZ=Europe/Paris date +%F)" --json assets -q '.assets[].name' 2>/dev/null)"
+          # et secours déjà envoyés, quel que soit le jour (tags envoye-NOM)
+          export DEJA_ENVOYES="$(gh release view "$(TZ=Europe/Paris date +%F)" --json assets -q '.assets[].name' 2>/dev/null)
+          $(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/envoye-" -q '.[].ref | sub("refs/tags/envoye-"; "")' 2>/dev/null)"
           python3 capture.py --sortie sortie ${{ inputs.force && '--force' || '' }}
 
       - name: Envoi dans la release du jour
-        if: steps.verif.outputs.capturer == 'true'
+        if: always() && steps.verif.outputs.capturer == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # secours envoyés : un tag envoye-NOM chacun, pour ne jamais les renvoyer
+          if [ -f sortie/secours.txt ]; then
+            while read -r nom; do
+              gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/envoye-$nom" -f sha="$GITHUB_SHA" >/dev/null || true
+            done < sortie/secours.txt
+          fi
           ls sortie/*.jpg >/dev/null 2>&1 || exit 0   # capture jetée (image noire ou figée)
           jour=$(TZ=Europe/Paris date +%F)
           gh release view "$jour" >/dev/null 2>&1 || gh release create "$jour" --title "Captures du $jour" --notes ""
