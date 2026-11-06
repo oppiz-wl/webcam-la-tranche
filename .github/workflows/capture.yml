@@ -77,7 +77,8 @@ jobs:
               gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/envoye-$nom" -f sha="$GITHUB_SHA" >/dev/null || true
             done < sortie/secours.txt
           fi
-          ls sortie/*.jpg >/dev/null 2>&1 || exit 0   # capture jetée (image noire ou figée)
+          # rien à envoyer : capture jetée (image noire ou figée), ou caméra mobile hors des bonnes vues
+          ls sortie/*.mp4 sortie/*.jpg >/dev/null 2>&1 || exit 0
           jour=$(TZ=Europe/Paris date +%F)
           gh release view "$jour" >/dev/null 2>&1 || gh release create "$jour" --title "Captures du $jour" --notes ""
           gh release upload "$jour" $(ls sortie/*.mp4 sortie/*.jpg 2>/dev/null) --clobber   # image seule possible (secours)

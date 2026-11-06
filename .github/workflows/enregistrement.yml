@@ -1,11 +1,9 @@
 # Enregistrement ponctuel d'un long extrait du flux d'une webcam (pour étudier le tour de la caméra :
-# positions, zooms), déposé dans la release « analyse-<webcam> ». Lancé à la main, ou une fois par la
-# planification ci-dessous (à retirer après usage).
+# positions, zooms), déposé dans la release « analyse-<webcam> ». Lancé à la main (onglet Actions),
+# par exemple pour refaire les vues de référence : python capture.py --reperes VIDEO coubre T1,T2,...
 name: Enregistrement pour analyse
 
 on:
-  schedule:
-    - cron: "0 9 6 11 *"            # 6 novembre, 10h heure de Paris : tour de la Coubre de jour
   workflow_dispatch:
     inputs:
       webcam:
