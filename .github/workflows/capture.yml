@@ -78,10 +78,12 @@ jobs:
             done < sortie/secours.txt
           fi
           # rien à envoyer : capture jetée (image noire ou figée), ou caméra mobile hors des bonnes vues
-          ls sortie/*.mp4 sortie/*.jpg >/dev/null 2>&1 || exit 0
+          # (vidéo seule, images seules ou les deux : ls échoue si un des motifs ne trouve rien)
+          fichiers=$(ls sortie/*.mp4 sortie/*.jpg 2>/dev/null || true)
+          [ -n "$fichiers" ] || exit 0
           jour=$(TZ=Europe/Paris date +%F)
           gh release view "$jour" >/dev/null 2>&1 || gh release create "$jour" --title "Captures du $jour" --notes ""
-          gh release upload "$jour" $(ls sortie/*.mp4 sortie/*.jpg 2>/dev/null) --clobber   # image seule possible (secours)
+          gh release upload "$jour" $fichiers --clobber
 
       # un seul message à la première panne, puis un autre quand un clip est de nouveau envoyé ;
       # l'état « en panne » est le tag « panne » du dépôt (les lancements sans capture n'y touchent pas)
