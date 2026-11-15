@@ -4,6 +4,9 @@
 name: Enregistrement pour analyse
 
 on:
+  schedule:                         # ponctuel (à retirer après usage) : réglage de la détection du zoom
+    - cron: "15 8 16 11 *"          # 16 novembre 9h15 heure de Paris, pleine mer
+    - cron: "0 11 16 11 *"          # 16 novembre 12h heure de Paris
   workflow_dispatch:
     inputs:
       webcam:
