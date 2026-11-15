@@ -25,9 +25,10 @@ dernière image fixe de Viewsurf, avec une alerte (une seule fois par clip ou im
 plusieurs jours : le workflow garde la trace des secours envoyés dans des tags envoye-NOM).
 
 La caméra de la Coubre (tour=True) tourne en direct continu sur plusieurs vues (~12 min) : on prend
-les ~2 min disponibles et on n'envoie que la vidéo du zoom sur les rouleaux au nord (vue serrée), sans
-images ; si le zoom n'est pas reconnu, tout le direct disponible part tel quel (capture brute), une
-fois par heure au plus, sinon rien (le lancement suivant tombera ailleurs dans le tour).
+les ~2 min disponibles, la vidéo (DUREE_VIDEO) seulement autour du zoom sur les rouleaux au nord (vue
+serrée) et une seule image, face à la mer ; si aucune des deux vues n'est reconnue, tout le direct
+disponible part tel quel (capture brute), une fois par heure au plus, sinon rien (le lancement suivant
+tombera ailleurs dans le tour).
 
 Sortie : DOSSIER/ID_AAAA-MM-JJ_HHhMM.mp4 et ID_AAAA-MM-JJ_HHhMM_1..5.jpg (heure de prise de vue,
 lue sur l'image quand la caméra l'incruste), une ligne de journal par lancement dans DOSSIER/capture.log.
@@ -58,8 +59,8 @@ WEBCAMS = [
 # None = pas de condition ; lieu : soleil et vent ; mer : vagues ; heure_incrustee : la caméra écrit
 # l'heure de prise de vue sur l'image ; cadrage : (x, y, largeur, hauteur) en fractions de l'image,
 # vidéo recadrée 1280 px pour le téléphone, None = vidéo entière ; tour : caméra mobile qui fait le
-# tour de plusieurs vues en ~12 min (direct continu) : seulement la vidéo de la vue serrée (zoom)
-# sur les rouleaux au nord, pas d'images (voir capture_tour)
+# tour de plusieurs vues en ~12 min (direct continu) : vidéo seulement autour de la vue serrée
+# (zoom) sur les rouleaux au nord, une seule image, face à la mer (voir capture_tour)
 FLUX = "https://{hote}.quanteec.com/contents/encodings/live/{source}/master.m3u8"
 HOTES = ["ds2-cache", "ds1-cache"]   # le lecteur du site passe de l'un à l'autre
 SHOM = "https://services.data.shom.fr/b2q8lrcdl4s04cbabsj4nhcb/hdm/spm/"
@@ -75,11 +76,11 @@ INTERVALLE = timedelta(minutes=15)  # écart entre deux lancements (première ca
 FRAICHEUR = timedelta(minutes=30)   # âge maximal du dernier clip terminé de la caméra
 MARGE = timedelta(minutes=30)
 # caméra mobile (tour) : vues serrées des rouleaux reconnues par corrélation avec les vues de
-# référence de reperes.json (vignettes en gris, bas de l'image)
+# référence de reperes.json (vignettes en gris, bas de l'image), vue face à la mer par les couleurs
 REPERES = Path(__file__).parent / "reperes.json"
 VIGNETTE, HAUT = (96, 54), 0.4       # gris ; on ignore les 40 % du haut (ciel, nuages)
 SERRE_SEUIL, SERRE_DUREE = 0.85, 8   # corrélation minimale, durée minimale (s)
-MARGE_ZOOM = 6                       # s gardées avant et après la vue serrée
+COULEUR, MER_DUREE = (64, 36), 5     # vignettes couleur ; durée minimale face à la mer (s)
 DUREES = {}                          # durée (s) des vidéos qui ne font pas DUREE_VIDEO, par nom
 BRUT = timedelta(minutes=60)         # aucune vue reconnue : capture brute, une par heure au plus
 NON_RECONNUE = set()                 # id des caméras dont la capture de ce lancement est brute
@@ -465,6 +466,34 @@ def vues_serrees(gris, reperes):
     return res
 
 
+def face_a_la_mer(f, bandes=8):
+    """Vignette RVB face à la mer : dans chacune des `bandes` verticales, du sable en bas puis de
+    l'eau au-dessus, et le rivage à la même hauteur partout (à 3/36 près), donc horizontal.
+    Écarte les vues obliques sur la plage, les dunes, la forêt et la nuit."""
+    l, h = COULEUR
+    lb, rivages = l // bandes, []
+    sable = lambda c: c[0] > c[1] + 25 and c[0] > 90      # (rouge, bleu) moyens d'une ligne
+    eau = lambda c: c[1] >= c[0]
+    for k in range(bandes):
+        lignes = []
+        for y in range(h):
+            r = b = 0
+            for x in range(k * lb, (k + 1) * lb):
+                i = (y * l + x) * 3
+                r, b = r + f[i], b + f[i + 2]
+            lignes.append((r / lb, b / lb))
+        y = h - 1
+        while y >= 0 and sable(lignes[y]):
+            y -= 1
+        if h - 1 - y < 3:
+            return False
+        rivage = next((z for z in range(y, max(y - 7, -1), -1) if eau(lignes[z])), None)
+        if rivage is None or sum(eau(lignes[z]) for z in range(max(rivage - 6, 0), rivage + 1)) < 5:
+            return False
+        rivages.append(rivage)
+    return max(rivages) - min(rivages) <= 3
+
+
 def plus_longue(oui, duree_min):
     """(première, dernière seconde) de la plus longue suite de True, si elle dure assez."""
     meilleure, debut = None, None
@@ -479,36 +508,48 @@ def plus_longue(oui, duree_min):
 
 
 def capture_tour(cam, sortie, deja):
-    """Caméra mobile : on prend tout le direct disponible (~2 min) et on n'en garde que la vidéo
-    de la vue serrée (zoom) sur les rouleaux au nord, avec MARGE_ZOOM s avant et après ; pas
-    d'images. Même retour que capture()."""
+    """Caméra mobile : on prend tout le direct disponible (~2 min), vidéo de DUREE_VIDEO autour de
+    la vue serrée (zoom) sur les rouleaux au nord si elle y est, une image au milieu de la vue face
+    à la mer si elle y est. Même retour que capture()."""
     tour, debut, taille = telecharger(cam, sortie, duree=None)
     try:
         reperes = [base64.b64decode(r) for r in json.loads(REPERES.read_text(encoding="utf-8"))[cam["id"]]]
         gris = _vignettes(tour, VIGNETTE)
         n = len(gris)
         serre = plus_longue(vues_serrees(gris, reperes), SERRE_DUREE)
-        heure = (debut + timedelta(seconds=serre[0] if serre else 0)).astimezone(PARIS)
-        video = sortie / f"{cam['id']}_{heure:%Y-%m-%d_%Hh%M}.mp4"
-        if not serre:
+        mer = plus_longue([face_a_la_mer(f) for f in _vignettes(tour, COULEUR, True)], MER_DUREE)
+        brute = not (serre or mer)
+        t0 = 0 if brute else min(x[0] for x in (serre, mer) if x)
+        heure = (debut + timedelta(seconds=t0)).astimezone(PARIS)
+        nom = f"{cam['id']}_{heure:%Y-%m-%d_%Hh%M}"
+        video = sortie / f"{nom}.mp4"
+        if brute:
             # filet de sécurité : la reconnaissance peut échouer (lumière, grande marée, vagues) ;
             # tout le direct disponible part alors tel quel, une fois par heure au plus (la vidéo
             # entière, dans la release, sert aussi à régler la détection)
             recentes = [heure_du_nom(d) for d in deja if d.startswith(cam["id"] + "_")]
             if any(h and timedelta(0) <= heure - h < BRUT for h in recentes):
-                raise PasLeBonMoment(f"pas de zoom sur les rouleaux dans les {n} s du direct")
+                raise PasLeBonMoment(f"ni zoom sur les rouleaux ni vue face à la mer dans les {n} s du direct")
             NON_RECONNUE.add(cam["id"])
             shutil.copyfile(tour, video)
             DUREES[video.name] = n
             return [video], heure, heure, taille
-        if video.name in deja:
+        if f"{nom}.mp4" in deja or f"{nom}_1.jpg" in deja:
             raise DejaEnvoye(f"capture de {heure:%Hh%M} déjà envoyée")
-        depart = max(0, serre[0] - MARGE_ZOOM) // 2 * 2          # sur une image clé (2 s)
-        duree = min(n, serre[1] + 1 + MARGE_ZOOM) - depart
-        subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", str(depart), "-i", str(tour), "-t", str(duree),
-                        "-c", "copy", "-movflags", "+faststart", str(video)], check=True)
-        DUREES[video.name] = duree
-        return [video], heure, heure, taille
+        fichiers = []
+        if serre:                           # centrée sur la vue serrée, début sur une image clé (2 s)
+            d = min(DUREE_VIDEO, n)
+            depart = int(min(max(0, (serre[0] + serre[1] + 1) / 2 - d / 2), n - d)) // 2 * 2
+            subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", str(depart), "-i", str(tour), "-t", str(d),
+                            "-c", "copy", "-movflags", "+faststart", str(video)], check=True)
+            DUREES[video.name] = d
+            fichiers.append(video)
+        if mer:                             # une image, au milieu de la vue face à la mer
+            image = sortie / f"{nom}_1.jpg"
+            subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", f"{(mer[0] + mer[1] + 1) / 2:.1f}", "-i", str(tour),
+                            "-frames:v", "1", "-q:v", "2", str(image)], check=True)
+            fichiers.append(image)
+        return fichiers, heure, heure, taille
     finally:
         tour.unlink()
 
@@ -657,7 +698,7 @@ def traiter(cam, local, sortie, deja, force):
             envoi = [video] + fichiers[1:]
         texte_album = legende(cam, heure, mr, mt, diffusion)
         if cam["id"] in NON_RECONNUE:
-            texte_album += "\n🔎 Zoom non reconnu : capture brute des 2 min du direct"
+            texte_album += "\n🔎 Vues non reconnues : capture brute des 2 min du direct"
             etat += " (brute)"
         etat += ", " + envoyer_album(envoi, texte_album, not premiere, taille)
         etat += ", avec son" if premiere else ", silencieux"
