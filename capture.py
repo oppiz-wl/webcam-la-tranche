@@ -26,8 +26,8 @@ plusieurs jours : le workflow garde la trace des secours envoyés dans des tags 
 
 La caméra de la Coubre (tour=True) tourne en direct continu sur plusieurs vues (~12 min) : on prend
 les ~144 s disponibles, la vidéo seulement autour d'une vue serrée des rouleaux et les images seulement
-face à la mer ; si aucune des deux n'y est, rien n'est envoyé (le lancement suivant tombera ailleurs
-dans le tour).
+face à la mer ; si aucune des deux n'est reconnue, tout le direct disponible part tel quel (capture
+brute), une fois par heure au plus, sinon rien (le lancement suivant tombera ailleurs dans le tour).
 
 Sortie : DOSSIER/ID_AAAA-MM-JJ_HHhMM.mp4 et ID_AAAA-MM-JJ_HHhMM_1..5.jpg (heure de prise de vue,
 lue sur l'image quand la caméra l'incruste), une ligne de journal par lancement dans DOSSIER/capture.log.
@@ -80,6 +80,8 @@ REPERES = Path(__file__).parent / "reperes.json"
 VIGNETTE, HAUT = (96, 54), 0.4       # gris ; on ignore les 40 % du haut (ciel, nuages)
 SERRE_SEUIL, SERRE_DUREE = 0.85, 8   # corrélation minimale, durée minimale (s)
 COULEUR, MER_DUREE = (64, 36), 5     # vignettes couleur ; durée minimale face à la mer (s)
+BRUT = timedelta(minutes=60)         # aucune vue reconnue : capture brute, une par heure au plus
+NON_RECONNUE = set()                 # id des caméras dont la capture de ce lancement est brute
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://maree.shom.fr/"}
 JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 ROSE = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO"]
@@ -513,11 +515,27 @@ def capture_tour(cam, sortie, deja):
         n = len(gris)
         serre = plus_longue(vues_serrees(gris, reperes), SERRE_DUREE)
         mer = plus_longue([face_a_la_mer(f) for f in _vignettes(tour, COULEUR, True)], MER_DUREE)
-        if not (serre or mer):
-            raise PasLeBonMoment(f"ni vue serrée des rouleaux ni vue face à la mer dans les {n} s du direct")
-        t0 = min(x[0] for x in (serre, mer) if x)
+        brute = not (serre or mer)
+        t0 = 0 if brute else min(x[0] for x in (serre, mer) if x)
         heure = (debut + timedelta(seconds=t0)).astimezone(PARIS)
         nom = f"{cam['id']}_{heure:%Y-%m-%d_%Hh%M}"
+        if brute:
+            # filet de sécurité : la reconnaissance peut échouer (lumière, grande marée, vagues) ;
+            # tout le direct disponible part alors tel quel, une fois par heure au plus, avec des
+            # images réparties (la vidéo entière, dans la release, sert aussi à régler la détection)
+            recentes = [heure_du_nom(d) for d in deja if d.startswith(cam["id"] + "_")]
+            if any(h and timedelta(0) <= heure - h < BRUT for h in recentes):
+                raise PasLeBonMoment(f"ni vue serrée des rouleaux ni vue face à la mer dans les {n} s du direct")
+            NON_RECONNUE.add(cam["id"])
+            video = sortie / f"{nom}.mp4"
+            shutil.copyfile(tour, video)
+            fichiers = [video]
+            for i in range(NB_IMAGES):
+                image = sortie / f"{nom}_{i + 1}.jpg"
+                subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", f"{(i + 0.5) * n / NB_IMAGES:.1f}",
+                                "-i", str(tour), "-frames:v", "1", "-q:v", "2", str(image)], check=True)
+                fichiers.append(image)
+            return fichiers, heure, heure, taille
         if f"{nom}.mp4" in deja or f"{nom}_1.jpg" in deja:
             raise DejaEnvoye(f"capture de {heure:%Hh%M} déjà envoyée")
         fichiers = []
@@ -684,7 +702,11 @@ def traiter(cam, local, sortie, deja, force):
         if cam["cadrage"]:
             video, taille = video_telephone(cam, fichiers[0], taille)
             envoi = [video] + fichiers[1:]
-        etat += ", " + envoyer_album(envoi, legende(cam, heure, mr, mt, diffusion), not premiere, taille)
+        texte_album = legende(cam, heure, mr, mt, diffusion)
+        if cam["id"] in NON_RECONNUE:
+            texte_album += "\n🔎 Vues non reconnues : capture brute des 2 min du direct"
+            etat += " (brute)"
+        etat += ", " + envoyer_album(envoi, texte_album, not premiere, taille)
         etat += ", avec son" if premiere else ", silencieux"
     ligne = f"{cam['id']}  {texte}  {etat}  {json.dumps([f.name for f in fichiers], ensure_ascii=False)}"
     return ligne, envoye, "ÉCHEC" in etat
