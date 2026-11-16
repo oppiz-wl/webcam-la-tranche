@@ -5,6 +5,7 @@
   python capture.py --force                 -> capture quoi qu'il arrive, sans filtre (test)
   python capture.py --timelapse IMAGES      -> timelapse des images d'une journée (une par webcam)
   python capture.py --muet                  -> alerte si une caméra n'a rien envoyé de la journée (soir)
+  python capture.py --resume                -> créneaux de capture du lendemain, en un message (soir)
   options : --sortie DOSSIER (défaut : sortie), --webcam ID (une seule webcam)
 
 Lancé par GitHub Actions (.github/workflows/capture.yml et timelapse.yml), ou à la main ; un seul
@@ -28,7 +29,12 @@ La caméra de la Coubre (tour=True) tourne en direct continu sur plusieurs vues 
 les ~2 min disponibles, la vidéo (DUREE_VIDEO) seulement autour du zoom sur les rouleaux au nord,
 reconnu aux sauts de zoom de la caméra (x2 puis x0,5, quel que soit le temps), et une seule image, face
 à la mer ; si aucune des deux vues n'y est, rien n'est envoyé (le lancement suivant tombera ailleurs
-dans le tour).
+dans le tour). Quand aucune vidéo du zoom n'est partie depuis 3 h, le lancement attend le zoom en
+relisant le direct (10 min au plus, les mois où HORAIRES le permet ; 2 attentes vaines par jour au
+plus, notées par un fichier ID_..._attente.txt dans la release du jour).
+
+À chaque lancement, --verifier regarde aussi si chaque caméra diffuse : un message quand elle est
+coupée depuis 24 h (tag coupee-ID), un autre dès qu'elle rediffuse.
 
 Sortie : DOSSIER/ID_AAAA-MM-JJ_HHhMM.mp4 et ID_AAAA-MM-JJ_HHhMM_1..5.jpg (heure de prise de vue,
 lue sur l'image quand la caméra l'incruste), une ligne de journal par lancement dans DOSSIER/capture.log.
@@ -68,6 +74,8 @@ MAREE = SHOM + "wl?harborName={port}&duration=1&date={jour}&utc=standard&nbWater
 COEFF = SHOM + "coeff?harborName={port}&duration=1&date={jour}&utc=1&correlation=1"
 VAGUES = ("https://marine-api.open-meteo.com/v1/marine?latitude={0}&longitude={1}"
           "&current=wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_period")
+PREVISION = ("https://marine-api.open-meteo.com/v1/marine?latitude={0}&longitude={1}"
+             "&hourly=wave_height&timezone=Europe%2FParis&forecast_days=3")
 VENT = ("https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}"
         "&current=wind_speed_10m,wind_direction_10m,wind_gusts_10m")
 DUREE_VIDEO = 60                    # s
@@ -76,6 +84,13 @@ INTERVALLE = timedelta(minutes=15)  # écart entre deux lancements (première ca
 FRAICHEUR = timedelta(minutes=30)   # âge maximal du dernier clip terminé de la caméra
 MARGE = timedelta(minutes=30)
 MUET = 12                           # lancements favorables (3 h) sans aucune capture du jour : alerte
+COUPURE = timedelta(hours=24)       # caméra sans nouveau clip depuis ce délai : signalée coupée
+# par mois : (première heure, dernière heure) des lancements de cron-job.org (toutes les 15 min) et
+# attente maximale (s) du zoom d'une caméra mobile ; 0 = les autres mois. L'attente consomme des
+# minutes GitHub Actions (2 000 par mois) : elle n'est possible que les mois aux journées courtes.
+HORAIRES = {0: (7, 21, 0), 11: (8, 18, 600), 12: (8, 18, 600), 1: (8, 18, 600)}
+ESSAIS = 2                          # attentes du zoom restées vaines, par jour, au plus
+RECOUVREMENT = 30                   # s communes à deux lectures successives du direct pendant l'attente
 # caméra mobile (tour) : le zoom sur les rouleaux au nord est reconnu à ses sauts de zoom (x2 à
 # l'entrée, x0,5 à la sortie, en 1 à 3 s), la vue face à la mer aux couleurs (sable / eau)
 VIGNETTE = (96, 54)                  # vignettes grises, une par seconde
@@ -409,13 +424,13 @@ def telecharger(cam, sortie, perime=False, duree=DUREE_VIDEO):
         time.sleep(15)
 
 
-def capture(cam, sortie, deja=(), perime=False):
+def capture(cam, sortie, deja=(), perime=False, attente=0):
     """(fichiers, heure de prise de vue, heure de diffusion, taille), en heure locale. Nom des
     fichiers = ID + heure de prise de vue (lue sur l'image, sinon celle du flux), pour reconnaître
     un clip déjà envoyé (`deja` : noms des fichiers de la release du jour et des secours déjà
     envoyés)."""
     if cam["tour"]:
-        return capture_tour(cam, sortie, deja)
+        return capture_tour(cam, sortie, deja, attente)
     video, debut, taille = telecharger(cam, sortie, perime)
     images = []
     for i in range(NB_IMAGES):
@@ -553,41 +568,77 @@ def plus_longue(oui, duree_min):
     return meilleure
 
 
-def capture_tour(cam, sortie, deja):
+def capture_tour(cam, sortie, deja, attente=0):
     """Caméra mobile : on prend tout le direct disponible (~2 min), vidéo de DUREE_VIDEO autour de
     la vue serrée (zoom) sur les rouleaux au nord si elle y est, une image au milieu de la vue face
-    à la mer si elle y est. Même retour que capture()."""
-    tour, debut, taille = telecharger(cam, sortie, duree=None)
+    à la mer si elle y est. attente (s) : tant que le zoom n'y est pas, on relit le direct (lectures
+    qui se recouvrent de RECOUVREMENT s) ; une attente vaine laisse ID_..._attente.txt dans sortie.
+    Même retour que capture()."""
+    depart, limite = time.monotonic(), time.monotonic() + attente
+    video, image, heures, duree = sortie / "en_cours_zoom.mp4", sortie / "en_cours_mer.jpg", {}, 0
     try:
-        gris = _vignettes(tour, VIGNETTE)
-        n = len(gris)
-        serre = passage_zoome(gris)
-        mer = plus_longue([face_a_la_mer(f) for f in _vignettes(tour, COULEUR, True)], MER_DUREE)
-        brute = not (serre or mer)
-        t0 = 0 if brute else min(x[0] for x in (serre, mer) if x)
-        heure = (debut + timedelta(seconds=t0)).astimezone(PARIS)
+        while True:
+            lecture = time.monotonic()
+            tour, debut, taille = telecharger(cam, sortie, duree=None)
+            try:
+                gris = _vignettes(tour, VIGNETTE)
+                n = len(gris)
+                serre = passage_zoome(gris)
+                if serre:                   # centrée sur le passage zoomé, début sur une image clé (2 s)
+                    duree = min(DUREE_VIDEO, n)
+                    t = int(min(max(0, (serre[0] + serre[1] + 1) / 2 - duree / 2), n - duree)) // 2 * 2
+                    subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", str(t), "-i", str(tour), "-t",
+                                    str(duree), "-c", "copy", "-movflags", "+faststart", str(video)], check=True)
+                    heures["video"] = debut + timedelta(seconds=serre[0])
+                if "image" not in heures:   # une image, au milieu de la vue face à la mer
+                    mer = plus_longue([face_a_la_mer(f) for f in _vignettes(tour, COULEUR, True)], MER_DUREE)
+                    if mer:
+                        subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", f"{(mer[0] + mer[1] + 1) / 2:.1f}",
+                                        "-i", str(tour), "-frames:v", "1", "-q:v", "2", str(image)], check=True)
+                        heures["image"] = debut + timedelta(seconds=mer[0])
+            finally:
+                tour.unlink()
+            pause = max(20, n - RECOUVREMENT - (time.monotonic() - lecture))
+            if serre or time.monotonic() + pause >= limite:
+                break
+            time.sleep(pause)
+        if attente:
+            attendu = f"{time.monotonic() - depart:.0f} s d'attente"
+            print(f"{cam['id']} : zoom {'trouvé après' if serre else 'introuvable en'} {attendu}")
+            if not serre:
+                local = datetime.now(timezone.utc).astimezone(PARIS)
+                (sortie / f"{cam['id']}_{local:%Y-%m-%d_%Hh%M}_attente.txt").write_text(attendu + "\n")
+        if not heures:
+            raise PasLeBonMoment("ni zoom sur les rouleaux ni vue face à la mer "
+                                 + (f"en {attendu}" if attente else f"dans les {n} s du direct"))
+        heure = min(heures.values()).astimezone(PARIS)
         nom = f"{cam['id']}_{heure:%Y-%m-%d_%Hh%M}"
-        video = sortie / f"{nom}.mp4"
-        if brute:
-            raise PasLeBonMoment(f"ni zoom sur les rouleaux ni vue face à la mer dans les {n} s du direct")
         if f"{nom}.mp4" in deja or f"{nom}_1.jpg" in deja:
             raise DejaEnvoye(f"capture de {heure:%Hh%M} déjà envoyée")
         fichiers = []
-        if serre:                           # centrée sur le passage zoomé, début sur une image clé (2 s)
-            d = min(DUREE_VIDEO, n)
-            depart = int(min(max(0, (serre[0] + serre[1] + 1) / 2 - d / 2), n - d)) // 2 * 2
-            subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", str(depart), "-i", str(tour), "-t", str(d),
-                            "-c", "copy", "-movflags", "+faststart", str(video)], check=True)
-            DUREES[video.name] = d
-            fichiers.append(video)
-        if mer:                             # une image, au milieu de la vue face à la mer
-            image = sortie / f"{nom}_1.jpg"
-            subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", f"{(mer[0] + mer[1] + 1) / 2:.1f}", "-i", str(tour),
-                            "-frames:v", "1", "-q:v", "2", str(image)], check=True)
-            fichiers.append(image)
+        if "video" in heures:
+            fichiers.append(video.replace(sortie / f"{nom}.mp4"))
+            DUREES[fichiers[0].name] = duree
+        if "image" in heures:
+            fichiers.append(image.replace(sortie / f"{nom}_1.jpg"))
         return fichiers, heure, heure, taille
     finally:
-        tour.unlink()
+        for f in (video, image):            # rien d'inachevé dans sortie (tout y part dans la release)
+            if f.exists():
+                f.unlink()
+
+
+def attente_zoom(cam, local, deja):
+    """Attente (s) du zoom permise à ce lancement : aucune vidéo de la caméra depuis 3 h, pas
+    d'attente vaine depuis 1 h, et moins de ESSAIS attentes vaines aujourd'hui."""
+    noms = [d for d in deja if d.startswith(cam["id"] + "_")]
+    essais = [heure_du_nom(d) for d in noms if d.endswith("_attente.txt") and f"_{local:%Y-%m-%d}_" in d]
+    videos = [heure_du_nom(d) for d in noms if d.endswith(".mp4")]
+    if len(essais) >= ESSAIS or any(h and local - h < timedelta(hours=1) for h in essais):
+        return 0
+    if any(h and timedelta(0) <= local - h < timedelta(hours=3) for h in videos):
+        return 0
+    return HORAIRES.get(local.month, HORAIRES[0])[2]
 
 
 def video_telephone(cam, video, taille):
@@ -701,7 +752,8 @@ def traiter(cam, local, sortie, deja, force):
         return f"{cam['id']}  {texte}  rien à faire", False, False
     heure, diffusion, envoye_secours = local, None, False
     try:
-        (fichiers, heure, diffusion, taille), etat = capture(cam, sortie, deja), "ok"
+        attente = attente_zoom(cam, local, deja) if cam["tour"] and not force else 0
+        (fichiers, heure, diffusion, taille), etat = capture(cam, sortie, deja, attente=attente), "ok"
     except DejaEnvoye as e:
         fichiers, etat = [], f"rien de nouveau ({e})"
     except PasLeBonMoment as e:
@@ -726,7 +778,8 @@ def traiter(cam, local, sortie, deja, force):
         # première capture de la marée (le lancement précédent n'aurait pas capturé) : avec son
         premiere = not force and not conditions(cam, local - INTERVALLE, houle=False)[0]
         if cam["tour"] and not force:       # caméra mobile : rien d'envoyé depuis 3 h (cette marée)
-            recents = [heure_du_nom(d) for d in deja if d.startswith(cam["id"] + "_")]
+            recents = [heure_du_nom(d) for d in deja if d.startswith(cam["id"] + "_")
+                       and d.endswith((".mp4", ".jpg"))]
             premiere = not any(h and timedelta(0) <= local - h < timedelta(hours=3) for h in recents)
         envoi = fichiers
         if cam["cadrage"]:
@@ -747,10 +800,11 @@ def muet(cams, local, deja):
     for cam in cams:
         if cam["houle_min"] is not None:    # sans vagues, ne rien envoyer est normal
             continue
-        debut = local.replace(hour=7, minute=0, second=0, microsecond=0)
+        debut = local.replace(hour=HORAIRES.get(local.month, HORAIRES[0])[0], minute=0, second=0, microsecond=0)
         heures = [debut + i * INTERVALLE for i in range(60) if debut + i * INTERVALLE <= local]
         bons = sum(conditions(cam, h, houle=False)[0] for h in heures)
-        recu = any(n.startswith(f"{cam['id']}_{local:%Y-%m-%d}") for n in deja)
+        recu = any(n.startswith(f"{cam['id']}_{local:%Y-%m-%d}") and n.endswith((".mp4", ".jpg"))
+                   for n in deja)
         tag = f"repos/{depot}/git/refs/tags/muet-{cam['id']}"
         signale = bool(depot) and subprocess.run(["gh", "api", tag.replace("/refs/", "/ref/")],
                                                  capture_output=True).returncode == 0
@@ -772,6 +826,138 @@ def muet(cams, local, deja):
               f"{', déjà signalée' if signale else ''}  -> {etat}")
 
 
+def tags(prefixe):
+    """Noms des tags du dépôt qui commencent par prefixe ; None hors GitHub Actions ou en cas d'erreur."""
+    depot = os.environ.get("GITHUB_REPOSITORY")
+    if not depot:
+        return None
+    r = subprocess.run(["gh", "api", f"repos/{depot}/git/matching-refs/tags/{prefixe}", "-q", ".[].ref"],
+                       capture_output=True, text=True)
+    return {l.split("/tags/", 1)[1] for l in r.stdout.split()} if r.returncode == 0 else None
+
+
+def dernier_clip(cam):
+    """Début (UTC) du dernier segment vidéo en ligne de la caméra, None si aucun n'est daté."""
+    source, dates = source_du_flux(cam), []
+    for hote in HOTES:
+        try:
+            url = FLUX.format(hote=hote, source=source)
+            variantes = [l for l in _get(url).splitlines() if l and not l.startswith("#")]
+            playlist = _get(url.rsplit("/", 1)[0] + "/" + variantes[0])
+            for date in re.findall(r"#EXT-X-PROGRAM-DATE-TIME:(\S+)", playlist)[-1:]:
+                dates.append(datetime.fromisoformat(date.replace("Z", "+00:00").replace("+0000", "+00:00")))
+        except Exception:
+            pass
+    return max(dates, default=None)
+
+
+def etat_cameras(cams):
+    """Une caméra sans nouveau clip depuis COUPURE est signalée une fois (tag coupee-ID), puis un
+    message part dès qu'elle rediffuse, quelle que soit la marée."""
+    depot, coupees = os.environ.get("GITHUB_REPOSITORY"), tags("coupee-")
+    if coupees is None:
+        return
+    for cam in cams:
+        try:
+            fin = dernier_clip(cam)
+        except Exception:
+            fin = None
+        if fin is None:
+            continue
+        age, tag, vu = datetime.now(timezone.utc) - fin, f"coupee-{cam['id']}", fin.astimezone(PARIS)
+        if age > COUPURE and tag not in coupees:
+            r = subprocess.run(["gh", "api", "-X", "POST", f"repos/{depot}/git/refs", "-f",
+                                f"ref=refs/tags/{tag}", "-f", f"sha={os.environ['GITHUB_SHA']}"],
+                               capture_output=True)
+            if r.returncode == 0:
+                etat = telegram("sendMessage", {"disable_notification": "true", "text": (
+                    f"⚠️ {cam['nom']} : la caméra ne diffuse plus depuis le {JOURS[vu.weekday()]} "
+                    f"{vu:%d/%m à %Hh%M}. Un message arrivera dès qu'elle rediffusera.")})
+                print(f"{cam['id']}  caméra coupée depuis {vu:%d/%m %Hh%M}, {etat}")
+        elif age < FRAICHEUR and tag in coupees:
+            subprocess.run(["gh", "api", "-X", "DELETE", f"repos/{depot}/git/refs/tags/{tag}"],
+                           capture_output=True)
+            suite = "à la prochaine bonne marée" + (" avec assez de vagues" if cam["houle_min"] else "")
+            etat = telegram("sendMessage", {"text": (
+                f"✅ {cam['nom']} : la caméra rediffuse (depuis {vu:%Hh%M} au plus tard). "
+                f"Les captures reprendront {suite}.")})
+            print(f"{cam['id']}  caméra de retour, {etat}")
+
+
+def _hm(minutes):
+    return f"{int(minutes // 60)}h{int(minutes % 60):02d}"
+
+
+def creneaux(cam, jour):
+    """Créneaux de capture du jour (datetime à midi, heure légale) : [(début, fin, pleine mer ou
+    None, coefficient ou None)], en minutes depuis minuit ; pleine mer = (minutes, hauteur)."""
+    coef_proche = maree(cam, jour)["coef"]
+    serie = _series[cam["port"], f"{jour:%Y-%m-%d}"]
+    lever, coucher = soleil(jour.date(), cam["lieu"])
+    h1, h2, _ = HORAIRES.get(jour.month, HORAIRES[0])
+    bornes = []
+    for h in (lever - MARGE, coucher + MARGE):
+        h = h.astimezone(PARIS)
+        bornes.append(h.hour * 60 + h.minute)
+    a, b = max(bornes[0], h1 * 60), min(bornes[1], h2 * 60 + 45)
+    pleines = [serie[k] for k in range(1, len(serie) - 1)
+               if serie[k][1] >= serie[k - 1][1] and serie[k][1] > serie[k + 1][1]]
+    coefs = []
+    try:
+        coefs = [int(c) for c in json.loads(_get(COEFF.format(port=cam["port"], jour=f"{jour:%Y-%m-%d}")))[0][0]]
+    except Exception:
+        pass
+    resultat, debut, fin = [], None, None
+    for m, v in serie + [(10 ** 6, 0)]:
+        if a <= m <= b and v >= cam["hauteur_min"]:
+            debut, fin = (m if debut is None else debut), m
+        elif debut is not None:
+            pm = min(pleines, key=lambda p: abs(p[0] - (debut + fin) / 2), default=None)
+            if pm and not debut - 240 <= pm[0] <= fin + 240:
+                pm = None
+            coef = coefs[pleines.index(pm)] if pm and len(coefs) == len(pleines) else (coef_proche if pm else None)
+            resultat.append((debut, fin, pm, coef))
+            debut = None
+    return resultat
+
+
+def resume(cams, local):
+    """Message du soir : créneaux de capture du lendemain (jour + marée) par caméra, avec la pleine
+    mer, le coefficient et les vagues prévues."""
+    demain = (local + timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
+    coupees = tags("coupee-") or set()
+    lignes = [f"🗓 Demain {JOURS[demain.weekday()]} {demain:%d/%m} : créneaux de capture"]
+    for cam in cams:
+        lignes.append("")
+        lignes.append(f"📍 {cam['nom']}" + (" (caméra coupée)" if f"coupee-{cam['id']}" in coupees else ""))
+        try:
+            liste = creneaux(cam, demain)
+        except Exception as e:
+            lignes.append(f"marée inconnue ({e})")
+            continue
+        vagues = {}
+        try:
+            p = json.loads(_get(PREVISION.format(*cam["mer"])))["hourly"]
+            vagues = dict(zip(p["time"], p["wave_height"]))
+        except Exception:
+            pass
+        if not liste:
+            lignes.append("aucun créneau (marée trop basse de jour)")
+        for debut, fin, pm, coef in liste:
+            ligne = f"🌊 {_hm(debut)} à {_hm(fin)}"
+            if pm:
+                ligne += f" · PM {_hm(pm[0])} ({_num(pm[1], 2)} m" + (f", coef {coef})" if coef else ")")
+            v = vagues.get(f"{demain:%Y-%m-%d}T{int((debut + fin) / 2 // 60):02d}:00")
+            if v is not None:
+                ligne += f" · vagues {_num(v)} m"
+                if cam["houle_min"] is not None:
+                    ligne += " ✅" if v >= cam["houle_min"] else f" ❌ (< {_num(cam['houle_min'])} m)"
+            lignes.append(ligne)
+    texte = "\n".join(lignes)
+    print(texte)
+    print(telegram("sendMessage", {"text": texte, "disable_notification": "true"}))
+
+
 def main():
     """--verifier n'écrit que capturer=true/false (dans $GITHUB_OUTPUT sous GitHub Actions),
     pour n'installer ffmpeg que si une capture est nécessaire."""
@@ -784,7 +970,13 @@ def main():
     local = datetime.now(timezone.utc).astimezone(PARIS)
     if "--muet" in arg:
         return muet(cams, local, os.environ.get("DEJA_ENVOYES", "").split())
+    if "--resume" in arg:
+        return resume(cams, local)
     if "--verifier" in arg:
+        try:
+            etat_cameras(cams)
+        except Exception as e:              # ne doit jamais empêcher une capture
+            print(f"état des caméras : {e}")
         capturer = force
         for cam in cams:
             ok, texte, _, _ = conditions(cam, local)
