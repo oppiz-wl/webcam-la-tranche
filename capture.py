@@ -4,6 +4,7 @@
   python capture.py                         -> capture les webcams dont les conditions sont remplies
   python capture.py --force                 -> capture quoi qu'il arrive, sans filtre (test)
   python capture.py --timelapse IMAGES      -> timelapse des images d'une journée (une par webcam)
+  python capture.py --muet                  -> alerte si une caméra n'a rien envoyé de la journée (soir)
   options : --sortie DOSSIER (défaut : sortie), --webcam ID (une seule webcam)
 
 Lancé par GitHub Actions (.github/workflows/capture.yml et timelapse.yml), ou à la main ; un seul
@@ -74,6 +75,7 @@ NB_IMAGES, ECART = 5, 10            # 5 images espacées de 10 s
 INTERVALLE = timedelta(minutes=15)  # écart entre deux lancements (première capture d'une marée)
 FRAICHEUR = timedelta(minutes=30)   # âge maximal du dernier clip terminé de la caméra
 MARGE = timedelta(minutes=30)
+MUET = 12                           # lancements favorables (3 h) sans aucune capture du jour : alerte
 # caméra mobile (tour) : le zoom sur les rouleaux au nord est reconnu à ses sauts de zoom (x2 à
 # l'entrée, x0,5 à la sortie, en 1 à 3 s), la vue face à la mer aux couleurs (sable / eau)
 VIGNETTE = (96, 54)                  # vignettes grises, une par seconde
@@ -737,6 +739,39 @@ def traiter(cam, local, sortie, deja, force):
     return ligne, envoye, "ÉCHEC" in etat
 
 
+def muet(cams, local, deja):
+    """Bilan du soir : une caméra sans condition de vagues qui n'a rien envoyé aujourd'hui alors
+    que MUET lancements au moins étaient favorables (jour + marée) déclenche une alerte Telegram,
+    une seule fois (tag muet-ID du dépôt), puis un message quand les captures reprennent."""
+    depot = os.environ.get("GITHUB_REPOSITORY")
+    for cam in cams:
+        if cam["houle_min"] is not None:    # sans vagues, ne rien envoyer est normal
+            continue
+        debut = local.replace(hour=7, minute=0, second=0, microsecond=0)
+        heures = [debut + i * INTERVALLE for i in range(60) if debut + i * INTERVALLE <= local]
+        bons = sum(conditions(cam, h, houle=False)[0] for h in heures)
+        recu = any(n.startswith(f"{cam['id']}_{local:%Y-%m-%d}") for n in deja)
+        tag = f"repos/{depot}/git/refs/tags/muet-{cam['id']}"
+        signale = bool(depot) and subprocess.run(["gh", "api", tag.replace("/refs/", "/ref/")],
+                                                 capture_output=True).returncode == 0
+        etat = "rien à signaler"
+        if recu and signale:
+            subprocess.run(["gh", "api", "-X", "DELETE", tag], capture_output=True)
+            etat = "reprise, " + telegram("sendMessage", {"text": f"✅ {cam['nom']} : les captures ont repris."})
+        elif not recu and bons >= MUET and not signale:
+            if depot:
+                subprocess.run(["gh", "api", "-X", "POST", f"repos/{depot}/git/refs", "-f",
+                                f"ref=refs/tags/muet-{cam['id']}", "-f", f"sha={os.environ['GITHUB_SHA']}"],
+                               capture_output=True)
+            etat = "ALERTE, " + telegram("sendMessage", {"text": (
+                f"⚠️ {cam['nom']} : aucune capture aujourd'hui alors que la marée était bonne pendant "
+                f"{bons * 15 // 60} h de jour. La reconnaissance des vues est peut-être à régler. "
+                f"Pas d'autre message tant que ça ne repart pas.")})
+        print(f"{local:%Y-%m-%d %H:%M}  {cam['id']}  {bons} lancements favorables, "
+              f"{'capture reçue' if recu else 'aucune capture'}"
+              f"{', déjà signalée' if signale else ''}  -> {etat}")
+
+
 def main():
     """--verifier n'écrit que capturer=true/false (dans $GITHUB_OUTPUT sous GitHub Actions),
     pour n'installer ffmpeg que si une capture est nécessaire."""
@@ -747,6 +782,8 @@ def main():
     force = "--force" in arg
     cams = [c for c in WEBCAMS if "--webcam" not in arg or c["id"] == arg[arg.index("--webcam") + 1]]
     local = datetime.now(timezone.utc).astimezone(PARIS)
+    if "--muet" in arg:
+        return muet(cams, local, os.environ.get("DEJA_ENVOYES", "").split())
     if "--verifier" in arg:
         capturer = force
         for cam in cams:

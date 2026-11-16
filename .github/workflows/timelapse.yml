@@ -1,5 +1,6 @@
 # Chaque soir à 21h15 UTC (23h15 l'été, 22h15 l'hiver), après la dernière capture : timelapse
-# des images du jour (release du jour), une par webcam, envoyé au bot Telegram et ajouté à la release.
+# des images du jour (release du jour), une par webcam, envoyé au bot Telegram et ajouté à la release ;
+# et alerte si une caméra n'a rien envoyé de la journée malgré de bonnes marées.
 name: Timelapse du jour
 
 on:
@@ -35,6 +36,16 @@ jobs:
           else
             echo "pas de captures le $jour"
           fi
+
+      # caméra restée muette toute la journée malgré de bonnes marées (reconnaissance des vues en
+      # panne, par exemple) : une alerte Telegram, une seule fois (tag muet-ID), puis à la reprise
+      - name: Alerte caméra muette
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT: ${{ secrets.TELEGRAM_CHAT }}
+        run: |
+          export DEJA_ENVOYES="$(gh release view "$(TZ=Europe/Paris date +%F)" --json assets -q '.assets[].name' 2>/dev/null)"
+          python3 capture.py --muet
 
       - name: ffmpeg en cache
         id: cache-ffmpeg
