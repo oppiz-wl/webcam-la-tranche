@@ -30,8 +30,9 @@ les ~2 min disponibles, la vidéo (DUREE_VIDEO) seulement autour du zoom sur les
 reconnu aux sauts de zoom de la caméra (x2 puis x0,5, quel que soit le temps), et une seule image, face
 à la mer ; si aucune des deux vues n'y est, rien n'est envoyé (le lancement suivant tombera ailleurs
 dans le tour). Quand aucune vidéo du zoom n'est partie depuis 3 h, le lancement attend le zoom en
-relisant le direct (10 min au plus, les mois où HORAIRES le permet ; 2 attentes vaines par jour au
-plus, notées par un fichier ID_..._attente.txt dans la release du jour).
+relisant le direct (10 min au plus, les mois où HORAIRES le permet et s'il reste assez de minutes
+GitHub Actions pour finir le mois ; 2 attentes vaines par jour au plus, notées par un fichier
+ID_..._attente.txt dans la release du jour).
 
 À chaque lancement, --verifier regarde aussi si chaque caméra diffuse : un message quand elle est
 coupée depuis 24 h (tag coupee-ID), un autre dès qu'elle rediffuse.
@@ -90,6 +91,7 @@ COUPURE = timedelta(hours=24)       # caméra sans nouveau clip depuis ce délai
 # minutes GitHub Actions (2 000 par mois) : elle n'est possible que les mois aux journées courtes.
 HORAIRES = {0: (7, 21, 0), 11: (8, 18, 600), 12: (8, 18, 600), 1: (8, 18, 600)}
 ESSAIS = 2                          # attentes du zoom restées vaines, par jour, au plus
+QUOTA, RESERVE, MINUTES = 2000, 100, 1.3    # minutes Actions par mois, marge gardée, coût moyen d'un lancement
 RECOUVREMENT = 30                   # s communes à deux lectures successives du direct pendant l'attente
 # caméra mobile (tour) : le zoom sur les rouleaux au nord est reconnu à ses sauts de zoom (x2 à
 # l'entrée, x0,5 à la sortie, en 1 à 3 s), la vue face à la mer aux couleurs (sable / eau)
@@ -628,9 +630,28 @@ def capture_tour(cam, sortie, deja, attente=0):
                 f.unlink()
 
 
+def minutes_consommees(local):
+    """Minutes GitHub Actions consommées ce mois par le dépôt (chaque lancement arrondi à la minute
+    supérieure) ; None hors GitHub Actions ou si l'API ne répond pas."""
+    depot, total = os.environ.get("GITHUB_REPOSITORY"), 0
+    if not depot:
+        return None
+    for a, b in (("01", "10"), ("11", "20"), ("21", "31")):    # l'API ne rend que 1 000 lancements par filtre
+        r = subprocess.run(["gh", "api", "--paginate", "-q", r'.workflow_runs[] | "\(.run_started_at) \(.updated_at)"',
+                            f"repos/{depot}/actions/runs?per_page=100&created={local:%Y-%m}-{a}..{local:%Y-%m}-{b}"],
+                           capture_output=True, text=True)
+        if r.returncode:
+            return None
+        for ligne in r.stdout.splitlines():
+            debut, fin = (datetime.fromisoformat(x.replace("Z", "+00:00")) for x in ligne.split())
+            total += max(1, math.ceil((fin - debut).total_seconds() / 60))
+    return total
+
+
 def attente_zoom(cam, local, deja):
     """Attente (s) du zoom permise à ce lancement : aucune vidéo de la caméra depuis 3 h, pas
-    d'attente vaine depuis 1 h, et moins de ESSAIS attentes vaines aujourd'hui."""
+    d'attente vaine depuis 1 h, moins de ESSAIS attentes vaines aujourd'hui, et assez de minutes
+    GitHub Actions pour finir le mois (consommées + lancements à venir + attente <= QUOTA - RESERVE)."""
     noms = [d for d in deja if d.startswith(cam["id"] + "_")]
     essais = [heure_du_nom(d) for d in noms if d.endswith("_attente.txt") and f"_{local:%Y-%m-%d}_" in d]
     videos = [heure_du_nom(d) for d in noms if d.endswith(".mp4")]
@@ -638,7 +659,18 @@ def attente_zoom(cam, local, deja):
         return 0
     if any(h and timedelta(0) <= local - h < timedelta(hours=3) for h in videos):
         return 0
-    return HORAIRES.get(local.month, HORAIRES[0])[2]
+    h1, h2, attente = HORAIRES.get(local.month, HORAIRES[0])
+    consommees = minutes_consommees(local) if attente else None
+    if consommees is not None:
+        fin_du_mois = (local.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+        a_venir = (fin_du_mois.day - local.day) * ((h2 - h1 + 1) * 4 * MINUTES + 1)
+        if consommees + a_venir + attente / 60 > QUOTA - RESERVE:
+            print(f"{cam['id']} : pas d'attente du zoom, quota trop juste ({consommees} min consommées ce "
+                  f"mois + {a_venir:.0f} à venir)")
+            return 0
+    elif attente and os.environ.get("GITHUB_REPOSITORY"):
+        return 0                            # consommation inconnue : prudence
+    return attente
 
 
 def video_telephone(cam, video, taille):
