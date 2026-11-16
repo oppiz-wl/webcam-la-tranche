@@ -4,7 +4,6 @@
   python capture.py                         -> capture les webcams dont les conditions sont remplies
   python capture.py --force                 -> capture quoi qu'il arrive, sans filtre (test)
   python capture.py --timelapse IMAGES      -> timelapse des images d'une journée (une par webcam)
-  python capture.py --reperes VIDEO ID T,.. -> vues serrées de référence d'une caméra mobile (reperes.json)
   options : --sortie DOSSIER (défaut : sortie), --webcam ID (une seule webcam)
 
 Lancé par GitHub Actions (.github/workflows/capture.yml et timelapse.yml), ou à la main ; un seul
@@ -25,10 +24,10 @@ dernière image fixe de Viewsurf, avec une alerte (une seule fois par clip ou im
 plusieurs jours : le workflow garde la trace des secours envoyés dans des tags envoye-NOM).
 
 La caméra de la Coubre (tour=True) tourne en direct continu sur plusieurs vues (~12 min) : on prend
-les ~2 min disponibles, la vidéo (DUREE_VIDEO) seulement autour du zoom sur les rouleaux au nord (vue
-serrée) et une seule image, face à la mer ; si aucune des deux vues n'est reconnue, tout le direct
-disponible part tel quel (capture brute), une fois par heure au plus, sinon rien (le lancement suivant
-tombera ailleurs dans le tour).
+les ~2 min disponibles, la vidéo (DUREE_VIDEO) seulement autour du zoom sur les rouleaux au nord,
+reconnu aux sauts de zoom de la caméra (x2 puis x0,5, quel que soit le temps), et une seule image, face
+à la mer ; si aucune des deux vues n'y est, rien n'est envoyé (le lancement suivant tombera ailleurs
+dans le tour).
 
 Sortie : DOSSIER/ID_AAAA-MM-JJ_HHhMM.mp4 et ID_AAAA-MM-JJ_HHhMM_1..5.jpg (heure de prise de vue,
 lue sur l'image quand la caméra l'incruste), une ligne de journal par lancement dans DOSSIER/capture.log.
@@ -36,7 +35,7 @@ Si TELEGRAM_TOKEN et TELEGRAM_CHAT sont définis, l'album (date, marée, vagues,
 est envoyé au bot Telegram (configuration : config_telegram.py) ; seule la première capture
 d'une marée fait sonner le téléphone, les suivantes (et les tests --force) arrivent en silence.
 """
-import base64, json, math, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
+import json, math, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -75,15 +74,14 @@ NB_IMAGES, ECART = 5, 10            # 5 images espacées de 10 s
 INTERVALLE = timedelta(minutes=15)  # écart entre deux lancements (première capture d'une marée)
 FRAICHEUR = timedelta(minutes=30)   # âge maximal du dernier clip terminé de la caméra
 MARGE = timedelta(minutes=30)
-# caméra mobile (tour) : vues serrées des rouleaux reconnues par corrélation avec les vues de
-# référence de reperes.json (vignettes en gris, bas de l'image), vue face à la mer par les couleurs
-REPERES = Path(__file__).parent / "reperes.json"
-VIGNETTE, HAUT = (96, 54), 0.4       # gris ; on ignore les 40 % du haut (ciel, nuages)
-SERRE_SEUIL, SERRE_DUREE = 0.85, 8   # corrélation minimale, durée minimale (s)
+# caméra mobile (tour) : le zoom sur les rouleaux au nord est reconnu à ses sauts de zoom (x2 à
+# l'entrée, x0,5 à la sortie, en 1 à 3 s), la vue face à la mer aux couleurs (sable / eau)
+VIGNETTE = (96, 54)                  # vignettes grises, une par seconde
+SAUT = 7                             # différence moyenne entre deux secondes qui signale un saut de vue
+ZOOM_MAX, ZOOM_AVANT = 40, 25        # s de zoom gardées après un zoom avant / avant un zoom arrière
+SERRE_DUREE = 8                      # durée minimale (s) d'un passage zoomé
 COULEUR, MER_DUREE = (64, 36), 5     # vignettes couleur ; durée minimale face à la mer (s)
 DUREES = {}                          # durée (s) des vidéos qui ne font pas DUREE_VIDEO, par nom
-BRUT = timedelta(minutes=60)         # aucune vue reconnue : capture brute, une par heure au plus
-NON_RECONNUE = set()                 # id des caméras dont la capture de ce lancement est brute
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://maree.shom.fr/"}
 JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 ROSE = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSO", "SO", "OSO", "O", "ONO", "NO", "NNO"]
@@ -445,52 +443,98 @@ def _vignettes(video, taille, couleur=False):
     return [brut[i:i + n] for i in range(0, len(brut) - n + 1, n)]
 
 
-def _centre_reduit(v):
-    m = sum(v) / len(v)
-    e = math.sqrt(sum((p - m) ** 2 for p in v) / len(v)) or 1
-    return [(p - m) / e for p in v]
+def _ressemblance(a, b, zoom, dx, dy):
+    """Corrélation entre la vignette grise b et la vignette a agrandie `zoom` fois autour du centre
+    puis décalée de (dx, dy)."""
+    l, h = VIGNETTE
+    xs, ys = [], []
+    for y in range(4, h - 4, 2):
+        ya = int(h / 2 + (y - h / 2) / zoom + dy)
+        if not 0 <= ya < h:
+            continue
+        for x in range(4, l - 4, 2):
+            xa = int(l / 2 + (x - l / 2) / zoom + dx)
+            if 0 <= xa < l:
+                xs.append(a[ya * l + xa])
+                ys.append(b[y * l + x])
+    n = len(xs)
+    if n < 200:
+        return -1
+    mx, my = sum(xs) / n, sum(ys) / n
+    vx, vy = sum((p - mx) ** 2 for p in xs), sum((q - my) ** 2 for q in ys)
+    return sum((p - mx) * (q - my) for p, q in zip(xs, ys)) / (math.sqrt(vx * vy) or 1)
 
 
-def _bas(vignette):
-    """Bas de la vignette grise (sans le ciel)."""
-    return vignette[int(VIGNETTE[1] * HAUT) * VIGNETTE[0]:]
+def sauts_de_vue(gris):
+    """Sauts de vue de la caméra : [(première seconde, dernière seconde, nature)], nature = "avant"
+    (zoom x2), "arriere" (zoom x0,5) ou "autre" (changement de vue sans zoom, ou saut au bord)."""
+    n = len(gris)
+    diff = [sum(abs(p - q) for p, q in zip(gris[i], gris[i + 1])) / len(gris[i]) for i in range(n - 1)]
+    sauts, t = [], 0
+    while t < n - 1:
+        if diff[t] <= SAUT:
+            t += 1
+            continue
+        fin = t
+        while fin + 1 < n - 1 and diff[fin + 1] > SAUT:
+            fin += 1
+        for _ in range(2):                  # le saut commence et finit plus doucement : 2 s de marge
+            if t >= 1 and diff[t - 1] > SAUT / 2:
+                t -= 1
+            if fin + 1 < n - 1 and diff[fin + 1] > SAUT / 2:
+                fin += 1
+        nature = "autre"
+        if t >= 1 and fin + 2 < n:          # vue stable juste avant et juste après le saut
+            a, b = gris[t - 1], gris[fin + 2]
+            decalages = [(dx, dy) for dx in (-12, -6, 0, 6, 12) for dy in (-12, -6, 0, 6, 12)]
+            meme = max(_ressemblance(a, b, 1, dx, dy) for dx, dy in decalages)
+            avant = max(_ressemblance(a, b, 2, dx, dy) for dx, dy in decalages)
+            arriere = max(_ressemblance(b, a, 2, dx, dy) for dx, dy in decalages)
+            # seuils réglés sur des tours par beau temps et par temps gris et brumeux (peu de relief)
+            if max(avant, arriere) >= 0.75 and max(avant, arriere) > meme + 0.07 and abs(avant - arriere) >= 0.03:
+                nature = "avant" if avant > arriere else "arriere"
+        sauts.append((t, fin + 1, nature))
+        t = fin + 2
+    return sauts
 
 
-def vues_serrees(gris, reperes):
-    """Pour chaque seconde : la vue ressemble-t-elle à une des vues serrées de référence ?"""
-    refs = [_centre_reduit(_bas(r)) for r in reperes]
-    res = []
-    for f in gris:
-        v = _centre_reduit(_bas(f))
-        res.append(max(sum(a * b for a, b in zip(v, r)) / len(v) for r in refs) >= SERRE_SEUIL)
-    return res
+def passage_zoome(gris):
+    """(première, dernière seconde) du plus long passage zoomé sur les rouleaux, sinon None :
+    d'un zoom avant jusqu'au saut suivant (ZOOM_MAX s au plus), ou les ZOOM_AVANT s qui précèdent
+    un zoom arrière (depuis le saut précédent)."""
+    n, sauts, passages = len(gris), sauts_de_vue(gris), []
+    for i, (debut, fin, nature) in enumerate(sauts):
+        if nature == "avant":
+            suivant = sauts[i + 1][0] if i + 1 < len(sauts) else n
+            passages.append((fin + 1, min(suivant, fin + 1 + ZOOM_MAX) - 1))
+        elif nature == "arriere" and not (i and sauts[i - 1][2] == "avant"):
+            precedent = sauts[i - 1][1] + 1 if i else 0
+            passages.append((max(precedent, debut - ZOOM_AVANT), debut - 1))
+    passages = [p for p in passages if p[1] - p[0] + 1 >= SERRE_DUREE]
+    return max(passages, key=lambda p: p[1] - p[0], default=None)
 
 
 def face_a_la_mer(f, bandes=8):
-    """Vignette RVB face à la mer : dans chacune des `bandes` verticales, du sable en bas puis de
-    l'eau au-dessus, et le rivage à la même hauteur partout (à 3/36 près), donc horizontal.
+    """Vignette RVB face à la mer : dans chacune des `bandes` verticales, du sable tout en bas
+    (rouge nettement au-dessus du bleu, même par temps gris), de l'eau ou de l'écume sur les
+    10 lignes au-dessus, et le rivage à la même hauteur partout (à 3/36 près), donc horizontal.
     Écarte les vues obliques sur la plage, les dunes, la forêt et la nuit."""
     l, h = COULEUR
     lb, rivages = l // bandes, []
-    sable = lambda c: c[0] > c[1] + 25 and c[0] > 90      # (rouge, bleu) moyens d'une ligne
-    eau = lambda c: c[1] >= c[0]
     for k in range(bandes):
-        lignes = []
+        chaud = []                          # rouge - bleu moyen de chaque ligne de la bande
         for y in range(h):
-            r = b = 0
+            t = 0
             for x in range(k * lb, (k + 1) * lb):
                 i = (y * l + x) * 3
-                r, b = r + f[i], b + f[i + 2]
-            lignes.append((r / lb, b / lb))
+                t += f[i] - f[i + 2]
+            chaud.append(t / lb)
         y = h - 1
-        while y >= 0 and sable(lignes[y]):
+        while y >= 0 and chaud[y] > 20:     # sable
             y -= 1
-        if h - 1 - y < 3:
+        if y == h - 1 or y < 10 or sum(c < 12 for c in chaud[y - 9:y + 1]) < 9:
             return False
-        rivage = next((z for z in range(y, max(y - 7, -1), -1) if eau(lignes[z])), None)
-        if rivage is None or sum(eau(lignes[z]) for z in range(max(rivage - 6, 0), rivage + 1)) < 5:
-            return False
-        rivages.append(rivage)
+        rivages.append(y)
     return max(rivages) - min(rivages) <= 3
 
 
@@ -513,10 +557,9 @@ def capture_tour(cam, sortie, deja):
     à la mer si elle y est. Même retour que capture()."""
     tour, debut, taille = telecharger(cam, sortie, duree=None)
     try:
-        reperes = [base64.b64decode(r) for r in json.loads(REPERES.read_text(encoding="utf-8"))[cam["id"]]]
         gris = _vignettes(tour, VIGNETTE)
         n = len(gris)
-        serre = plus_longue(vues_serrees(gris, reperes), SERRE_DUREE)
+        serre = passage_zoome(gris)
         mer = plus_longue([face_a_la_mer(f) for f in _vignettes(tour, COULEUR, True)], MER_DUREE)
         brute = not (serre or mer)
         t0 = 0 if brute else min(x[0] for x in (serre, mer) if x)
@@ -524,20 +567,11 @@ def capture_tour(cam, sortie, deja):
         nom = f"{cam['id']}_{heure:%Y-%m-%d_%Hh%M}"
         video = sortie / f"{nom}.mp4"
         if brute:
-            # filet de sécurité : la reconnaissance peut échouer (lumière, grande marée, vagues) ;
-            # tout le direct disponible part alors tel quel, une fois par heure au plus (la vidéo
-            # entière, dans la release, sert aussi à régler la détection)
-            recentes = [heure_du_nom(d) for d in deja if d.startswith(cam["id"] + "_")]
-            if any(h and timedelta(0) <= heure - h < BRUT for h in recentes):
-                raise PasLeBonMoment(f"ni zoom sur les rouleaux ni vue face à la mer dans les {n} s du direct")
-            NON_RECONNUE.add(cam["id"])
-            shutil.copyfile(tour, video)
-            DUREES[video.name] = n
-            return [video], heure, heure, taille
+            raise PasLeBonMoment(f"ni zoom sur les rouleaux ni vue face à la mer dans les {n} s du direct")
         if f"{nom}.mp4" in deja or f"{nom}_1.jpg" in deja:
             raise DejaEnvoye(f"capture de {heure:%Hh%M} déjà envoyée")
         fichiers = []
-        if serre:                           # centrée sur la vue serrée, début sur une image clé (2 s)
+        if serre:                           # centrée sur le passage zoomé, début sur une image clé (2 s)
             d = min(DUREE_VIDEO, n)
             depart = int(min(max(0, (serre[0] + serre[1] + 1) / 2 - d / 2), n - d)) // 2 * 2
             subprocess.run([_ffmpeg(), "-v", "error", "-y", "-ss", str(depart), "-i", str(tour), "-t", str(d),
@@ -697,9 +731,6 @@ def traiter(cam, local, sortie, deja, force):
             video, taille = video_telephone(cam, fichiers[0], taille)
             envoi = [video] + fichiers[1:]
         texte_album = legende(cam, heure, mr, mt, diffusion)
-        if cam["id"] in NON_RECONNUE:
-            texte_album += "\n🔎 Vues non reconnues : capture brute des 2 min du direct"
-            etat += " (brute)"
         etat += ", " + envoyer_album(envoi, texte_album, not premiere, taille)
         etat += ", avec son" if premiere else ", silencieux"
     ligne = f"{cam['id']}  {texte}  {etat}  {json.dumps([f.name for f in fichiers], ensure_ascii=False)}"
@@ -711,13 +742,6 @@ def main():
     pour n'installer ffmpeg que si une capture est nécessaire."""
     arg = sys.argv
     sortie = Path(arg[arg.index("--sortie") + 1]) if "--sortie" in arg else Path("sortie")
-    if "--reperes" in arg:                  # --reperes VIDEO ID T1,T2,... : vues serrées de référence
-        video, ident, temps = arg[arg.index("--reperes") + 1:arg.index("--reperes") + 4]
-        gris = _vignettes(Path(video), VIGNETTE)
-        tout = json.loads(REPERES.read_text(encoding="utf-8")) if REPERES.exists() else {}
-        tout[ident] = [base64.b64encode(gris[int(t)]).decode() for t in temps.split(",")]
-        REPERES.write_text(json.dumps(tout, indent=1) + "\n", encoding="utf-8")
-        return print(f"{REPERES.name} : {ident}, {len(tout[ident])} vues")
     if "--timelapse" in arg:
         return timelapse(Path(arg[arg.index("--timelapse") + 1]), sortie)
     force = "--force" in arg

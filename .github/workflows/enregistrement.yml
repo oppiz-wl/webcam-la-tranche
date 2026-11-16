@@ -1,12 +1,9 @@
 # Enregistrement ponctuel d'un long extrait du flux d'une webcam (pour étudier le tour de la caméra :
 # positions, zooms), déposé dans la release « analyse-<webcam> ». Lancé à la main (onglet Actions),
-# par exemple pour refaire les vues de référence : python capture.py --reperes VIDEO coubre T1,T2,...
+# par exemple pour régler la détection du zoom si le tour de la caméra change.
 name: Enregistrement pour analyse
 
 on:
-  schedule:                         # ponctuel (à retirer après usage) : réglage de la détection du zoom
-    - cron: "15 8 16 11 *"          # 16 novembre 9h15 heure de Paris, pleine mer
-    - cron: "0 11 16 11 *"          # 16 novembre 12h heure de Paris
   workflow_dispatch:
     inputs:
       webcam:
