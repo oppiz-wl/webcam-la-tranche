@@ -10,9 +10,10 @@
 
 Lancé par GitHub Actions (.github/workflows/capture.yml et timelapse.yml), ou à la main ; un seul
 lancement traite toutes les webcams (quota de minutes). Conditions, par webcam : il fait jour
-(lever - 30 min à coucher + 30 min), la hauteur d'eau SHOM au port de référence atteint
-hauteur_min et, si houle_min est défini, la hauteur des vagues Open-Meteo l'atteint aussi (si le
-SHOM ou Open-Meteo ne répond pas, on capture quand même).
+(lever - 30 min à coucher + 30 min), la hauteur d'eau au port de référence atteint hauteur_min
+et, si houle_min est défini, la hauteur des vagues Open-Meteo l'atteint aussi (si Open-Meteo ne
+répond pas, on capture quand même). Hauteur d'eau : niveau de la mer prévu par Open-Meteo, recalé
+sur les hauteurs SHOM du port (le SHOM refuse les demandes du bot depuis le 20/11/2026).
 
 La playlist HLS garde les ~144 dernières secondes du direct : on télécharge les derniers segments
 (12 s chacun) au lieu d'attendre, on les assemble en une vidéo d'une minute (sans réencodage) et
@@ -52,17 +53,22 @@ WEBCAMS = [
     {"id": "la-tranche", "nom": "La Tranche-sur-Mer — embarcadère",
      "page": "https://pv.viewsurf.com/2094/La-Tranche-sur-mer-Embarcadere",
      "image_fixe": "https://filmspv.viewsurf.com/latranchesurmer02_live/media.jpg",
-     "port": "AIGUILLON_SUR_MER", "hauteur_min": 4.00, "houle_min": 1.0,
+     "port": "L'Aiguillon-sur-Mer", "maree": (46.29, -1.46, 4.25, 1.11, 1.00),
+     "hauteur_min": 4.00, "houle_min": 1.0,
      "lieu": (46.345, -1.433), "mer": (46.33, -1.45), "heure_incrustee": True, "cadrage": None,
      "tour": False},
     {"id": "coubre", "nom": "La Tremblade — phare de la Coubre",
      "page": "https://pv.viewsurf.com/1830/La-Tremblade-Phare-de-la-Coubre-Cote-Sauvage",
      "image_fixe": "https://filmspv.viewsurf.com/cotesauvage_live.stream/media.jpg",
-     "port": "LA_PALMYRE", "hauteur_min": 3.40, "houle_min": None,
+     "port": "La Palmyre", "maree": (45.68, -1.27, 3.61, 0.96, 0.75),
+     "hauteur_min": 3.40, "houle_min": None,
      "lieu": (45.695, -1.231), "mer": (45.68, -1.27), "heure_incrustee": False, "cadrage": None,
      "tour": True},
 ]
-# hauteur_min : m au-dessus du zéro des cartes au port SHOM ; houle_min : m de vagues (Open-Meteo),
+# maree : (lat, lon, a, b, décalage en h) : hauteur au port = a + b x niveau Open-Meteo au point
+# (lat, lon) décalage heures plus tôt, recalé le 27/11/2026 sur les hauteurs SHOM du 9 au 19/11
+# (écart type 0,19 m à L'Aiguillon, 0,11 m à La Palmyre ; même décision que le SHOM 97-98 % du temps) ;
+# hauteur_min : m au-dessus du zéro des cartes au port ; houle_min : m de vagues (Open-Meteo),
 # None = pas de condition ; lieu : soleil et vent ; mer : vagues ; heure_incrustee : la caméra écrit
 # l'heure de prise de vue sur l'image ; cadrage : (x, y, largeur, hauteur) en fractions de l'image,
 # vidéo recadrée 1280 px pour le téléphone, None = vidéo entière ; tour : caméra mobile qui fait le
@@ -70,9 +76,8 @@ WEBCAMS = [
 # (zoom) sur les rouleaux au nord, une seule image, face à la mer (voir capture_tour)
 FLUX = "https://{hote}.quanteec.com/contents/encodings/live/{source}/master.m3u8"
 HOTES = ["ds2-cache", "ds1-cache"]   # le lecteur du site passe de l'un à l'autre
-SHOM = "https://services.data.shom.fr/b2q8lrcdl4s04cbabsj4nhcb/hdm/spm/"
-MAREE = SHOM + "wl?harborName={port}&duration=1&date={jour}&utc=standard&nbWaterLevels=288"
-COEFF = SHOM + "coeff?harborName={port}&duration=1&date={jour}&utc=1&correlation=1"
+NIVEAU = ("https://marine-api.open-meteo.com/v1/marine?latitude={0}&longitude={1}"
+          "&hourly=sea_level_height_msl&timezone=Europe%2FParis&start_date={2}&end_date={3}")
 VAGUES = ("https://marine-api.open-meteo.com/v1/marine?latitude={0}&longitude={1}"
           "&current=wave_height,wave_direction,wave_period,swell_wave_height,swell_wave_period")
 PREVISION = ("https://marine-api.open-meteo.com/v1/marine?latitude={0}&longitude={1}"
@@ -113,8 +118,17 @@ except Exception:                   # Windows sans tzdata : heure locale du PC
 
 
 def _get(url, binaire=False):
-    with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
-        data = r.read()
+    for essai in (1, 2):                    # une coupure réseau passagère : un 2e essai
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=30) as r:
+                data = r.read()
+            break
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            if essai == 2:
+                raise
+            time.sleep(3)
     return data if binaire else data.decode("utf-8", "replace")
 
 
@@ -147,30 +161,49 @@ def soleil(jour, lieu):
 _series = {}
 
 
+def _catmull(v, t):
+    """Valeur au temps t (en heures, fractionnaire) d'une série horaire, lissée (Catmull-Rom)."""
+    i = int(t // 1)
+    u = t - i
+    p0, p1, p2, p3 = v[max(i - 1, 0)], v[i], v[min(i + 1, len(v) - 1)], v[min(i + 2, len(v) - 1)]
+    return 0.5 * (2 * p1 + (p2 - p0) * u + (2 * p0 - 5 * p1 + 4 * p2 - p3) * u * u
+                  + (3 * p1 - p0 - 3 * p2 + p3) * u ** 3)
+
+
+def serie_maree(cam, jour):
+    """Hauteurs d'eau prévues au port, toutes les 5 min du jour (date) : [(minutes, hauteur)]."""
+    cle = cam["id"], f"{jour:%Y-%m-%d}"
+    if cle not in _series:
+        lat, lon, a, b, decalage = cam["maree"]
+        veille, lendemain = jour - timedelta(days=1), jour + timedelta(days=1)
+        v = json.loads(_get(NIVEAU.format(lat, lon, f"{veille:%Y-%m-%d}", f"{lendemain:%Y-%m-%d}")))
+        v = v["hourly"]["sea_level_height_msl"]
+        if None in v[12:60]:
+            raise RuntimeError("niveau de la mer indisponible")
+        _series[cle] = [(m, round(a + b * _catmull(v, 24 + m / 60 - decalage), 2)) for m in range(0, 1440, 5)]
+    return _series[cle]
+
+
+def pleines_mers(serie):
+    """Pleines mers d'une série (minutes, hauteur) : les maxima sur 3 h de part et d'autre (écarte les
+    petites bosses de la courbe lissée à basse mer)."""
+    return [serie[k] for k in range(1, len(serie) - 1)
+            if serie[k][1] >= max(v for _, v in serie[max(0, k - 36):k + 37]) and serie[k][1] > serie[k + 1][1]]
+
+
 def maree(cam, local):
-    """Marée prédite à l'heure légale `local` : hauteur interpolée entre deux points SHOM (5 min),
-    sens, pleine mer la plus proche (heure, hauteur) et son coefficient (None si indisponible)."""
-    jour, port = f"{local:%Y-%m-%d}", cam["port"]
-    if (port, jour) not in _series:
-        points = json.loads(_get(MAREE.format(port=port, jour=jour)))[jour]
-        _series[port, jour] = [(int(h[:2]) * 60 + int(h[3:5]), v) for h, v in points]
-    serie = _series[port, jour]
+    """Marée prévue à l'heure légale `local` : hauteur interpolée (5 min), sens, pleine mer la plus
+    proche (heure, hauteur) ; pas de coefficient (None), le SHOM ne répondant plus."""
+    serie = serie_maree(cam, local.date())
     minutes = local.hour * 60 + local.minute + local.second / 60
     hauteur, montante = serie[-1][1], False
     for (m1, v1), (m2, v2) in zip(serie, serie[1:]):
         if m1 <= minutes <= m2:
             hauteur, montante = v1 + (v2 - v1) * (minutes - m1) / (m2 - m1), v2 > v1
             break
-    pleines = [serie[k] for k in range(1, len(serie) - 1)
-               if serie[k][1] >= serie[k - 1][1] and serie[k][1] > serie[k + 1][1]]
+    pleines = pleines_mers(serie)
     pm = min(pleines, key=lambda p: abs(p[0] - minutes)) if pleines else None
-    coef = None
-    try:
-        coefs = json.loads(_get(COEFF.format(port=port, jour=jour)))[0][0]
-        coef = int(coefs[pleines.index(pm)] if len(coefs) == len(pleines) else max(coefs, key=int))
-    except Exception:
-        pass
-    return {"hauteur": hauteur, "montante": montante, "pm": pm, "coef": coef}
+    return {"hauteur": hauteur, "montante": montante, "pm": pm, "coef": None}
 
 
 def meteo(cam):
@@ -193,7 +226,7 @@ def conditions(cam, local, houle=True):
     texte = "jour" if jour else "nuit"
     try:
         mr = maree(cam, local)
-    except Exception as e:                  # SHOM indisponible : on capture quand même (de jour)
+    except Exception as e:                  # marée indisponible : on capture quand même (de jour)
         mr, texte = None, f"{texte}, marée inconnue ({e})"
     if mr:
         texte += f", marée {mr['hauteur']:.2f} m"
@@ -214,15 +247,15 @@ def legende(cam, local, mr, mt, diffusion=None):
         retard = round((diffusion - local).total_seconds() / 60)
         lignes.append(f"⏱ Diffusé par la caméra avec {retard} min de retard")
     if mr:
-        ligne = f"🌊 Marée {'montante' if mr['montante'] else 'descendante'} : {_num(mr['hauteur'], 2)} m"
+        ligne = f"🌊 Marée {'montante' if mr['montante'] else 'descendante'} : ≈ {_num(mr['hauteur'], 1)} m"
         if mr["pm"]:
             m, h = mr["pm"]
-            ligne += f" · PM {int(m // 60):02d}h{int(m % 60):02d} ({_num(h, 2)} m)"
+            ligne += f" · PM ≈ {int(m // 60):02d}h{int(m % 60):02d} ({_num(h, 1)} m)"
         if mr["coef"]:
             ligne += f" · coef {mr['coef']}"
         lignes.append(ligne)
     else:
-        lignes.append("🌊 Marée : inconnue (SHOM indisponible)")
+        lignes.append("🌊 Marée : inconnue (Open-Meteo indisponible)")
     if mt:
         lignes.append(f"🏄 Vagues {_num(mt['vagues'])} m · {_num(mt['periode'])} s · "
                       f"{ROSE[round(mt['dir_vagues'] / 22.5) % 16]} — houle {_num(mt['houle'])} m · "
@@ -923,8 +956,7 @@ def _hm(minutes):
 def creneaux(cam, jour):
     """Créneaux de capture du jour (datetime à midi, heure légale) : [(début, fin, pleine mer ou
     None, coefficient ou None)], en minutes depuis minuit ; pleine mer = (minutes, hauteur)."""
-    coef_proche = maree(cam, jour)["coef"]
-    serie = _series[cam["port"], f"{jour:%Y-%m-%d}"]
+    serie = serie_maree(cam, jour.date())
     lever, coucher = soleil(jour.date(), cam["lieu"])
     h1, h2, _ = HORAIRES.get(jour.month, HORAIRES[0])
     bornes = []
@@ -932,13 +964,7 @@ def creneaux(cam, jour):
         h = h.astimezone(PARIS)
         bornes.append(h.hour * 60 + h.minute)
     a, b = max(bornes[0], h1 * 60), min(bornes[1], h2 * 60 + 45)
-    pleines = [serie[k] for k in range(1, len(serie) - 1)
-               if serie[k][1] >= serie[k - 1][1] and serie[k][1] > serie[k + 1][1]]
-    coefs = []
-    try:
-        coefs = [int(c) for c in json.loads(_get(COEFF.format(port=cam["port"], jour=f"{jour:%Y-%m-%d}")))[0][0]]
-    except Exception:
-        pass
+    pleines = pleines_mers(serie)
     resultat, debut, fin = [], None, None
     for m, v in serie + [(10 ** 6, 0)]:
         if a <= m <= b and v >= cam["hauteur_min"]:
@@ -947,8 +973,7 @@ def creneaux(cam, jour):
             pm = min(pleines, key=lambda p: abs(p[0] - (debut + fin) / 2), default=None)
             if pm and not debut - 240 <= pm[0] <= fin + 240:
                 pm = None
-            coef = coefs[pleines.index(pm)] if pm and len(coefs) == len(pleines) else (coef_proche if pm else None)
-            resultat.append((debut, fin, pm, coef))
+            resultat.append((debut, fin, pm, None))
             debut = None
     return resultat
 
@@ -978,7 +1003,7 @@ def resume(cams, local):
         for debut, fin, pm, coef in liste:
             ligne = f"🌊 {_hm(debut)} à {_hm(fin)}"
             if pm:
-                ligne += f" · PM {_hm(pm[0])} ({_num(pm[1], 2)} m" + (f", coef {coef})" if coef else ")")
+                ligne += f" · PM ≈ {_hm(pm[0])} ({_num(pm[1], 1)} m)"
             v = vagues.get(f"{demain:%Y-%m-%d}T{int((debut + fin) / 2 // 60):02d}:00")
             if v is not None:
                 ligne += f" · vagues {_num(v)} m"
