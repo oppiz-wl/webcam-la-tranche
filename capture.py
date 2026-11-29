@@ -96,7 +96,7 @@ COUPURE = timedelta(hours=24)       # caméra sans nouveau clip depuis ce délai
 # minutes GitHub Actions (2 000 par mois) : elle n'est possible que les mois aux journées courtes.
 HORAIRES = {0: (7, 21, 0), 11: (8, 18, 600), 12: (8, 18, 600), 1: (8, 18, 600)}
 ESSAIS = 2                          # attentes du zoom restées vaines, par jour, au plus
-QUOTA, RESERVE, MINUTES = 2000, 100, 1.3    # minutes Actions par mois, marge gardée, coût moyen d'un lancement
+QUOTA, RESERVE, MINUTES = 2000, 100, 1.6    # minutes Actions par mois, marge gardée, coût moyen d'un lancement (mesuré en novembre 2026)
 RECOUVREMENT = 30                   # s communes à deux lectures successives du direct pendant l'attente
 # caméra mobile (tour) : le zoom sur les rouleaux au nord est reconnu à ses sauts de zoom (x2 à
 # l'entrée, x0,5 à la sortie, en 1 à 3 s), la vue face à la mer aux couleurs (sable / eau)
@@ -669,9 +669,12 @@ def minutes_consommees(local):
     depot, total = os.environ.get("GITHUB_REPOSITORY"), 0
     if not depot:
         return None
-    for a, b in (("01", "10"), ("11", "20"), ("21", "31")):    # l'API ne rend que 1 000 lancements par filtre
+    dernier = ((local.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)).day
+    # l'API ne rend que 1 000 lancements par filtre : trois tranches (jamais un jour qui n'existe pas,
+    # comme le 31 novembre : l'API ne renverrait rien)
+    for a, b in ((1, 10), (11, 20), (21, dernier)):
         r = subprocess.run(["gh", "api", "--paginate", "-q", r'.workflow_runs[] | "\(.run_started_at) \(.updated_at)"',
-                            f"repos/{depot}/actions/runs?per_page=100&created={local:%Y-%m}-{a}..{local:%Y-%m}-{b}"],
+                            f"repos/{depot}/actions/runs?per_page=100&created={local:%Y-%m}-{a:02d}..{local:%Y-%m}-{b:02d}"],
                            capture_output=True, text=True)
         if r.returncode:
             return None
