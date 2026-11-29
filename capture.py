@@ -10,8 +10,9 @@
 
 Lancé par GitHub Actions (.github/workflows/capture.yml et timelapse.yml), ou à la main ; un seul
 lancement traite toutes les webcams (quota de minutes). Conditions, par webcam : il fait jour
-(lever - 30 min à coucher + 30 min), la hauteur d'eau au port de référence atteint hauteur_min
-et, si houle_min est défini, la hauteur des vagues Open-Meteo l'atteint aussi (si Open-Meteo ne
+(du lever au coucher du soleil, MARGE près), la hauteur d'eau au port de référence atteint
+hauteur_min si elle est définie (aucune caméra depuis le 29/11/2026 : on capture à toute marée) et,
+si houle_min est défini, la hauteur des vagues Open-Meteo l'atteint aussi (si Open-Meteo ne
 répond pas, on capture quand même). Hauteur d'eau : niveau de la mer prévu par Open-Meteo, recalé
 sur les hauteurs SHOM du port (le SHOM refuse les demandes du bot depuis le 20/11/2026).
 
@@ -54,21 +55,22 @@ WEBCAMS = [
      "page": "https://pv.viewsurf.com/2094/La-Tranche-sur-mer-Embarcadere",
      "image_fixe": "https://filmspv.viewsurf.com/latranchesurmer02_live/media.jpg",
      "port": "L'Aiguillon-sur-Mer", "maree": (46.29, -1.46, 4.25, 1.11, 1.00),
-     "hauteur_min": 4.00, "houle_min": 1.0,
+     "hauteur_min": None, "houle_min": 1.0,
      "lieu": (46.345, -1.433), "mer": (46.33, -1.45), "heure_incrustee": True, "cadrage": None,
      "tour": False},
     {"id": "coubre", "nom": "La Tremblade — phare de la Coubre",
      "page": "https://pv.viewsurf.com/1830/La-Tremblade-Phare-de-la-Coubre-Cote-Sauvage",
      "image_fixe": "https://filmspv.viewsurf.com/cotesauvage_live.stream/media.jpg",
      "port": "La Palmyre", "maree": (45.68, -1.27, 3.61, 0.96, 0.75),
-     "hauteur_min": 3.40, "houle_min": None,
+     "hauteur_min": None, "houle_min": None,
      "lieu": (45.695, -1.231), "mer": (45.68, -1.27), "heure_incrustee": False, "cadrage": None,
      "tour": True},
 ]
 # maree : (lat, lon, a, b, décalage en h) : hauteur au port = a + b x niveau Open-Meteo au point
 # (lat, lon) décalage heures plus tôt, recalé le 27/11/2026 sur les hauteurs SHOM du 9 au 19/11
 # (écart type 0,19 m à L'Aiguillon, 0,11 m à La Palmyre ; même décision que le SHOM 97-98 % du temps) ;
-# hauteur_min : m au-dessus du zéro des cartes au port ; houle_min : m de vagues (Open-Meteo),
+# hauteur_min : m au-dessus du zéro des cartes au port, None = toute marée (anciens seuils, jusqu'au
+# 29/11/2026 : 4,00 m à L'Aiguillon pour La Tranche, 3,40 m à La Palmyre pour la Coubre) ; houle_min : m de vagues (Open-Meteo),
 # None = pas de condition ; lieu : soleil et vent ; mer : vagues ; heure_incrustee : la caméra écrit
 # l'heure de prise de vue sur l'image ; cadrage : (x, y, largeur, hauteur) en fractions de l'image,
 # vidéo recadrée 1280 px pour le téléphone, None = vidéo entière ; tour : caméra mobile qui fait le
@@ -88,14 +90,14 @@ DUREE_VIDEO = 60                    # s
 NB_IMAGES, ECART = 5, 10            # 5 images espacées de 10 s
 INTERVALLE = timedelta(minutes=15)  # écart entre deux lancements (première capture d'une marée)
 FRAICHEUR = timedelta(minutes=30)   # âge maximal du dernier clip terminé de la caméra
-MARGE = timedelta(minutes=30)
+MARGE = timedelta(0)                # captures du lever au coucher du soleil (marge autour)
 MUET = 12                           # lancements favorables (3 h) sans aucune capture du jour : alerte
 COUPURE = timedelta(hours=24)       # caméra sans nouveau clip depuis ce délai : signalée coupée
 # par mois : (première heure, dernière heure) des lancements de cron-job.org (toutes les 15 min) et
 # attente maximale (s) du zoom d'une caméra mobile ; 0 = les autres mois. L'attente consomme des
 # minutes GitHub Actions : illimitées depuis que le dépôt est public (29/11/2026) ; si QUOTA est
 # rétabli (dépôt privé : 2 000 par mois), elle n'est possible que s'il reste assez de minutes.
-HORAIRES = {0: (7, 21, 0), 11: (8, 18, 600), 12: (8, 18, 600), 1: (8, 18, 600)}
+HORAIRES = {0: (6, 22, 600)}        # cron-job.org : toute l'année de 6h à 22h45 ; capture.py garde le jour
 ESSAIS = 2                          # attentes du zoom restées vaines, par jour, au plus
 QUOTA, RESERVE, MINUTES = None, 100, 1.6    # minutes Actions par mois (None : dépôt public, illimité depuis le 29/11/2026), marge, coût moyen d'un lancement (mesuré en novembre 2026)
 RECOUVREMENT = 30                   # s communes à deux lectures successives du direct pendant l'attente
@@ -231,7 +233,7 @@ def conditions(cam, local, houle=True):
         mr, texte = None, f"{texte}, marée inconnue ({e})"
     if mr:
         texte += f", marée {mr['hauteur']:.2f} m"
-        if mr["hauteur"] < cam["hauteur_min"]:
+        if cam["hauteur_min"] is not None and mr["hauteur"] < cam["hauteur_min"]:
             return False, f"{texte} < {cam['hauteur_min']:.2f} m", mr, None
     mt = meteo(cam) if houle and jour else None
     if mt and cam["houle_min"] is not None:
@@ -971,7 +973,7 @@ def creneaux(cam, jour):
     pleines = pleines_mers(serie)
     resultat, debut, fin = [], None, None
     for m, v in serie + [(10 ** 6, 0)]:
-        if a <= m <= b and v >= cam["hauteur_min"]:
+        if a <= m <= b and (cam["hauteur_min"] is None or v >= cam["hauteur_min"]):
             debut, fin = (m if debut is None else debut), m
         elif debut is not None:
             pm = min(pleines, key=lambda p: abs(p[0] - (debut + fin) / 2), default=None)
@@ -987,7 +989,7 @@ def resume(cams, local):
     mer, le coefficient et les vagues prévues."""
     demain = (local + timedelta(days=1)).replace(hour=12, minute=0, second=0, microsecond=0)
     coupees = tags("coupee-") or set()
-    lignes = [f"🗓 Demain {JOURS[demain.weekday()]} {demain:%d/%m} : créneaux de capture"]
+    lignes = [f"🗓 Demain {JOURS[demain.weekday()]} {demain:%d/%m}"]
     for cam in cams:
         lignes.append("")
         lignes.append(f"📍 {cam['nom']}" + (" (caméra coupée)" if f"coupee-{cam['id']}" in coupees else ""))
@@ -1002,12 +1004,19 @@ def resume(cams, local):
             vagues = dict(zip(p["time"], p["wave_height"]))
         except Exception:
             pass
+        if cam["hauteur_min"] is None:     # toute marée : la journée, puis chaque pleine mer
+            lever, coucher = soleil(demain.date(), cam["lieu"])
+            lever, coucher = (lever - MARGE).astimezone(PARIS), (coucher + MARGE).astimezone(PARIS)
+            lignes.append(f"☀️ Captures de {lever:%Hh%M} à {coucher:%Hh%M}")
+            a, b = lever.hour * 60 + lever.minute - 120, coucher.hour * 60 + coucher.minute + 120
+            liste = [(pm[0], pm[0], pm, None) for pm in pleines_mers(serie_maree(cam, demain.date()))
+                     if a <= pm[0] <= b]
         if not liste:
             lignes.append("aucun créneau (marée trop basse de jour)")
         for debut, fin, pm, coef in liste:
-            ligne = f"🌊 {_hm(debut)} à {_hm(fin)}"
+            ligne = f"🌊 {_hm(debut)} à {_hm(fin)}" if cam["hauteur_min"] is not None else "🌊"
             if pm:
-                ligne += f" · PM ≈ {_hm(pm[0])} ({_num(pm[1], 1)} m)"
+                ligne += (" · " if cam["hauteur_min"] is not None else " ") + f"PM ≈ {_hm(pm[0])} ({_num(pm[1], 1)} m)"
             v = vagues.get(f"{demain:%Y-%m-%d}T{int((debut + fin) / 2 // 60):02d}:00")
             if v is not None:
                 ligne += f" · vagues {_num(v)} m"

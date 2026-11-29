@@ -1,5 +1,5 @@
-# Lancé de l'extérieur par cron-job.org (toutes les 15 min, heure de Paris : de 8h à 18h45 de
-# novembre à janvier, de 7h à 21h45 le reste de l'année, voir HORAIRES dans capture.py ; POST sur
+# Lancé de l'extérieur par cron-job.org (toutes les 15 min de 6h à 22h45, heure de Paris, toute
+# l'année ; capture.py ne garde que le jour, du lever au coucher du soleil ; POST sur
 # l'API workflow_dispatch avec un jeton limité à ce dépôt), car la planification de GitHub prenait
 # jusqu'à 40 min de retard. 44 à 60 lancements/jour ; dépôt public depuis le 29/11/2026 (minutes
 # Actions illimitées) ; l'hiver, un lancement peut attendre le zoom de la caméra de la Coubre.
