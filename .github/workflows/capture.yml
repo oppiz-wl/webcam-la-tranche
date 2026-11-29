@@ -2,7 +2,8 @@
 # novembre à janvier, de 7h à 21h45 le reste de l'année, voir HORAIRES dans capture.py ; POST sur
 # l'API workflow_dispatch avec un jeton limité à ce dépôt), car la planification de GitHub prenait
 # jusqu'à 40 min de retard. 44 à 60 lancements/jour ; dépôt public depuis le 29/11/2026 (minutes
-# dépôt privé ; l'hiver, les minutes gagnées servent à attendre le zoom de la caméra de la Coubre. Chaque lancement traite toutes les webcams de capture.py
+# Actions illimitées) ; l'hiver, un lancement peut attendre le zoom de la caméra de la Coubre.
+# Chaque lancement traite toutes les webcams de capture.py
 # (WEBCAMS) ; capture.py vérifie pour chacune le jour (soleil), la marée et les vagues, sinon le
 # lancement s'arrête en ~10 s. Les vidéos et images
 # vont dans une release par jour (onglet « Releases ») et au bot Telegram (secrets TELEGRAM_TOKEN /
