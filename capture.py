@@ -93,10 +93,11 @@ MUET = 12                           # lancements favorables (3 h) sans aucune ca
 COUPURE = timedelta(hours=24)       # caméra sans nouveau clip depuis ce délai : signalée coupée
 # par mois : (première heure, dernière heure) des lancements de cron-job.org (toutes les 15 min) et
 # attente maximale (s) du zoom d'une caméra mobile ; 0 = les autres mois. L'attente consomme des
-# minutes GitHub Actions (2 000 par mois) : elle n'est possible que les mois aux journées courtes.
+# minutes GitHub Actions : illimitées depuis que le dépôt est public (29/11/2026) ; si QUOTA est
+# rétabli (dépôt privé : 2 000 par mois), elle n'est possible que s'il reste assez de minutes.
 HORAIRES = {0: (7, 21, 0), 11: (8, 18, 600), 12: (8, 18, 600), 1: (8, 18, 600)}
 ESSAIS = 2                          # attentes du zoom restées vaines, par jour, au plus
-QUOTA, RESERVE, MINUTES = 2000, 100, 1.6    # minutes Actions par mois, marge gardée, coût moyen d'un lancement (mesuré en novembre 2026)
+QUOTA, RESERVE, MINUTES = None, 100, 1.6    # minutes Actions par mois (None : dépôt public, illimité depuis le 29/11/2026), marge, coût moyen d'un lancement (mesuré en novembre 2026)
 RECOUVREMENT = 30                   # s communes à deux lectures successives du direct pendant l'attente
 # caméra mobile (tour) : le zoom sur les rouleaux au nord est reconnu à ses sauts de zoom (x2 à
 # l'entrée, x0,5 à la sortie, en 1 à 3 s), la vue face à la mer aux couleurs (sable / eau)
@@ -696,7 +697,7 @@ def attente_zoom(cam, local, deja):
     if any(h and timedelta(0) <= local - h < timedelta(hours=3) for h in videos):
         return 0
     h1, h2, attente = HORAIRES.get(local.month, HORAIRES[0])
-    consommees = minutes_consommees(local) if attente else None
+    consommees = minutes_consommees(local) if attente and QUOTA else None
     if consommees is not None:
         fin_du_mois = (local.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
         a_venir = (fin_du_mois.day - local.day) * ((h2 - h1 + 1) * 4 * MINUTES + 1)
@@ -704,7 +705,7 @@ def attente_zoom(cam, local, deja):
             print(f"{cam['id']} : pas d'attente du zoom, quota trop juste ({consommees} min consommées ce "
                   f"mois + {a_venir:.0f} à venir)")
             return 0
-    elif attente and os.environ.get("GITHUB_REPOSITORY"):
+    elif attente and QUOTA and os.environ.get("GITHUB_REPOSITORY"):
         return 0                            # consommation inconnue : prudence
     return attente
 
